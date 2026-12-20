@@ -1,0 +1,7 @@
+# Pins Rust for rust/rat-core. It sits at the repo root because rustup reads the
+# toolchain file from the current directory, and the Amber build runs
+# `cargo build --manifest-path rust/rat-core/Cargo.toml` from here.
+# scripts/check-rust-toolchain.sh keeps it valid in CI.
+[toolchain]
+channel = "1.96.1"
+profile = "minimal"

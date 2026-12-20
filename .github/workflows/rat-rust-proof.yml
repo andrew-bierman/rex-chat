@@ -4,12 +4,16 @@ on:
   pull_request:
     paths:
       - 'rust/rat-core/**'
+      - 'rust-toolchain.toml'
+      - 'scripts/check-rust-toolchain.sh'
       - '.github/workflows/rat-rust-proof.yml'
       - 'docs/RUST-ACP-PROOF.md'
   push:
     branches: [main, rat/acp-stdio-proof-e4aae0f]
     paths:
       - 'rust/rat-core/**'
+      - 'rust-toolchain.toml'
+      - 'scripts/check-rust-toolchain.sh'
       - '.github/workflows/rat-rust-proof.yml'
       - 'docs/RUST-ACP-PROOF.md'
 

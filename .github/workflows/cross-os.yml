@@ -20,6 +20,12 @@ jobs:
       - name: Test kittybrowser Python suite
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s experiments/kittybrowser -p 'test_*.py' -v
 
+      - name: Rust toolchain pin
+        run: bash scripts/check-rust-toolchain.sh
+
+      - name: Show selected toolchain
+        run: rustup show active-toolchain
+
       - name: Test rat-core
         run: |
           cargo test --manifest-path rust/rat-core/Cargo.toml --locked
