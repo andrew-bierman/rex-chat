@@ -8,7 +8,7 @@ The macOS desktop bundle is named `Rat.app`, the standalone Rust ACP owner binar
 
 ## Install Rex plugin & CLI (Linux & macOS)
 
-Building from source requires Rust 1.89+, Bun, Rex, and an ACP or TUI coding agent (`agy`, `claude`, `codex`, `opencode`, `pi`, `copilot`, etc.):
+Building from source requires [rustup](https://rustup.rs) (`rust-toolchain.toml` pins Rust 1.96.1, so no default toolchain is needed), Bun, Rex, and an ACP or TUI coding agent (`agy`, `claude`, `codex`, `opencode`, `pi`, `copilot`, etc.):
 
 ```sh
 ./scripts/install-local.sh
