@@ -84,7 +84,7 @@ amber.setup({
   plugins = {
     {
       "andrew-bierman/rex-chat",
-      build = 'cargo build --manifest-path rust/rat-core/Cargo.toml --locked --release --features acp-wire --bin rat-rex-owner && mkdir -p "$AMBER_PREFIX/bin" && cp rust/rat-core/target/release/rat-rex-owner "$AMBER_PREFIX/bin/rat-rex-owner" && bun install --cwd packages/rat-chat-web && bun run --cwd packages/rat-chat-web build && bun install --cwd packages/rat-chat && bun run --cwd packages/rat-chat build && cp packages/rat-chat/dist/rat-chat "$AMBER_PREFIX/bin/rat-chat" && cp packages/rat-chat/dist/pixel-app.cjs "$AMBER_PREFIX/bin/pixel-app.cjs" && ln -sf rat-chat "$AMBER_PREFIX/bin/rex-chat" && "$AMBER_PREFIX/bin/rat-chat" setup',
+      build = 'cargo build --manifest-path rust/rat-core/Cargo.toml --locked --release --features acp-wire --bin rat-rex-owner && mkdir -p "$AMBER_PREFIX/bin" && cp "${CARGO_TARGET_DIR:-rust/rat-core/target}/release/rat-rex-owner" "$AMBER_PREFIX/bin/rat-rex-owner" && bun install --cwd packages/rat-chat-web && bun run --cwd packages/rat-chat-web build && bun install --cwd packages/rat-chat && bun run --cwd packages/rat-chat build && cp packages/rat-chat/dist/rat-chat "$AMBER_PREFIX/bin/rat-chat" && cp packages/rat-chat/dist/pixel-app.cjs "$AMBER_PREFIX/bin/pixel-app.cjs" && ln -sf rat-chat "$AMBER_PREFIX/bin/rex-chat" && "$AMBER_PREFIX/bin/rat-chat" setup',
       opts = {
         renderer = "auto",
         placement = "auto", -- "auto" | "panel" | "split"
@@ -97,11 +97,12 @@ amber.setup({
 })
 ```
 
-Then install and build via Amber:
+Then reload Rex so it loads the plugin spec, install `rex-chat`, and verify your config:
 
 ```sh
-amber install
-amber build
+rex config reload
+amber install andrew-bierman/rex-chat
+rex config check
 ```
 
 ### Rex Actions

@@ -11,7 +11,7 @@ cat > "$root/bin/tool" <<'STUB'
 set -eu
 tool=${0##*/}
 if [[ $tool == "${FAIL:-}" && "$*" == */.rat-install/* ]]; then exit 1; fi
-hash=72fd7c342fa996acb0b8b0af349a7bc273e94105e3ef6d9b52a0cf93bae19b1e
+hash=480b5810237cca1a76db53e0afca6b0a4c2c26baab14b910748d89f3530e6241
 case $tool in
   mv)
     if [[ ${FAIL_SWAP:-} == yes && $1 == */.rat-install/Rat.app ]]; then exit 1; fi

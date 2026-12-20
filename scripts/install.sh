@@ -51,8 +51,8 @@ main() {
       ;;
     install|upgrade)
       # Advance both pins only after verifying the new architecture receipt.
-      base=https://github.com/andrew-bierman/rex-chat/releases/download/v0.1.0
-      pin=72fd7c342fa996acb0b8b0af349a7bc273e94105e3ef6d9b52a0cf93bae19b1e
+      base=https://github.com/andrew-bierman/rex-chat/releases/download/v0.5.0
+      pin=480b5810237cca1a76db53e0afca6b0a4c2c26baab14b910748d89f3530e6241
       for asset in Rat.zip Rat.zip.sha256; do
         curl --disable --proto '=https' -fsSL "$base/$asset" -o "$stage/$asset"
       done
