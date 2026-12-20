@@ -16,10 +16,10 @@ Shipped and covered by automated CI across Linux and macOS:
 
 ## Near-term priorities
 
-### 1. Distribution & installer parity ([#87](https://github.com/andrew-bierman/rex-chat/issues/87))
+### 1. Distribution & installer parity
 
-- **Advance macOS installer pin**: Verify the latest signed `Rat.zip` release on a clean Apple silicon Mac per [docs/RELEASING.md](docs/RELEASING.md) and update `scripts/install.sh` (and `scripts/test-install.sh`) from `v0.1.0` to `v0.5.0+` — or automate pin promotion during tagged releases.
-- **Homebrew cask**: Publish a cask for `Rat.app` in `andrew-bierman/homebrew-tap` with automated sync on new GitHub Releases.
+- ✅ **macOS installer pin** (done in [#89](https://github.com/andrew-bierman/rex-chat/pull/89)): `scripts/install.sh` and `scripts/test-install.sh` install `v0.5.0` (`Rat.zip` SHA-256 `480b5810237cca1a76db53e0afca6b0a4c2c26baab14b910748d89f3530e6241`). Follow-up: automate pin promotion during tagged releases.
+- ✅ **Homebrew cask** (done): `brew install --cask andrew-bierman/tap/rex-chat` installs `Casks/rex-chat.rb` from `andrew-bierman/homebrew-tap`, and the tap's hourly `sync-rex-chat.yml` workflow keeps it current with new GitHub Releases.
 - **Prebuilt `rat-chat` & `rat-service` binaries**: Attach compiled `rat-chat` and `rat-service` release artifacts (macOS arm64 and Linux x86_64) alongside `Rat.zip` and `rat-rex-owner-*` so Amber and Linux users do not need Rust 1.89+ and Bun locally to install.
 - **Ecosystem discovery**: Submit `andrew-bierman/rex-chat` to `rawnly/awesome-rex`.
 
