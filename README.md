@@ -26,6 +26,14 @@ amber.setup({
 })
 ```
 
+Then reload Rex, install the plugin, and verify the config:
+
+```sh
+rex config reload
+amber install andrew-bierman/rex-chat
+rex config check
+```
+
 The plugin exposes three Rex actions:
 
 - `rex_chat` (**Chat: Open (Focused Pane or Pick)**) — attaches to a live ACP socket for the focused pane, auto-mirrors a focused TUI agent pane (`rat-chat mirror`), or opens a cross-session picker for saved sessions, live agent panes across all Rex sessions, and new ACP chats.
@@ -36,7 +44,15 @@ On compact viewports (`< 85` columns) and iOS Rex clients, floating chat panels 
 
 ## Install native macOS app (macOS 14+, Apple silicon)
 
-GitHub Releases publish signed and notarized `Rat.zip` archives (plus `rat-rex-owner` tarballs for macOS arm64 and Linux x86_64) through `v0.5.0`. The CLI installer below currently pins the clean-account-verified `v0.1.0` archive while promotion to `v0.5.0+` is tracked in [#87](https://github.com/andrew-bierman/rex-chat/issues/87). You need Rex and an ACP agent on `PATH`.
+GitHub Releases publish signed and notarized `Rat.zip` archives (plus `rat-rex-owner` tarballs for macOS arm64 and Linux x86_64) through `v0.5.0`. You need Rex and an ACP agent on `PATH`.
+
+Install with Homebrew:
+
+```sh
+brew install --cask andrew-bierman/tap/rex-chat
+```
+
+Or install `v0.5.0` directly to `~/Applications/Rat.app`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/andrew-bierman/rex-chat/main/scripts/install.sh | /bin/bash
