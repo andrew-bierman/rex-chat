@@ -5,8 +5,8 @@ import {
   loadOrCreateServiceConfig,
   rotateServiceToken,
 } from "./service-auth";
+import { VERSION } from "./version";
 
-const VERSION = "0.1.0";
 
 const HELP_TEXT = `rat-service v${VERSION}
 

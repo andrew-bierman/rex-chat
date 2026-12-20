@@ -8,8 +8,8 @@ import { GENERATED_PIXEL_APP_CJS } from "./assets.generated";
 import { OwnerClient } from "./owner";
 import { startBridgeServer } from "./server";
 import { RexTerminalMirrorTransport, startMirrorBridgeServer } from "./tui-mirror";
+import { VERSION } from "./version";
 
-const VERSION = "0.1.0";
 
 const HELP_TEXT = `rat-chat v${VERSION}
 

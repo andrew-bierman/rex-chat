@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import pkg from "../package.json" with { type: "json" };
 import { startMockOwner, type MockOwnerController } from "./mock-owner";
 import {
   findJsRuntime,
@@ -45,7 +46,7 @@ describe("compiled dist/rat-chat binary", () => {
     const verOut = await new Response(verProc.stdout).text();
     const verCode = await verProc.exited;
     expect(verCode).toBe(0);
-    expect(verOut.trim()).toContain("rat-chat");
+    expect(verOut.trim()).toBe(`rat-chat ${pkg.version}`);
   });
 
   test("dist/rat-chat serve <stateDir> prints JSON and serves /api/state", async () => {
