@@ -3,6 +3,7 @@ import type { ChatState } from "../api/types";
 import {
   canSendPrompt,
   canStopTurn,
+  emptyStateCopy,
   extractLiveTurnView,
   isTrustedClick,
   mapToolStatusToPartState,
@@ -155,5 +156,116 @@ describe("permission & UI state gating", () => {
     ]);
     expect(mapToolStatusToPartState("completed")).toBe("output-available");
     expect(mapToolStatusToPartState("approval-requested")).toBe("approval-requested");
+  });
+});
+
+describe("mergeChatState history", () => {
+  const turn = (n: number) => ({ prompt: `p${n}`, reply: `r${n}` });
+
+  it("appends only the turns it has not seen when history_from overlaps", () => {
+    const merged = mergeChatState(
+      makeState({ revision: 1 }),
+      makeState({ revision: 2, history_from: 1, history: [turn(1), turn(2), turn(3)] }),
+      [turn(0), turn(1)],
+    );
+    expect(merged?.completedTurns).toEqual([turn(0), turn(1), turn(2), turn(3)]);
+  });
+
+  it("appends everything when history_from continues exactly where it left off", () => {
+    const merged = mergeChatState(
+      null,
+      makeState({ history_from: 2, history: [turn(2)] }),
+      [turn(0), turn(1)],
+    );
+    expect(merged?.completedTurns).toEqual([turn(0), turn(1), turn(2)]);
+  });
+
+  it("adds nothing when the incoming history is already known", () => {
+    const known = [turn(0), turn(1)];
+    const merged = mergeChatState(
+      null,
+      makeState({ history_from: 0, history: [turn(0), turn(1)] }),
+      known,
+    );
+    expect(merged?.completedTurns).toEqual(known);
+    // The caller's array is never mutated.
+    expect(merged?.completedTurns).not.toBe(known);
+  });
+
+  it("does not splice in turns from beyond a gap", () => {
+    const merged = mergeChatState(
+      null,
+      makeState({ history_from: 5, history: [turn(5)] }),
+      [turn(0)],
+    );
+    expect(merged?.completedTurns).toEqual([turn(0)]);
+  });
+
+  it("asks for a resync when events are elided but the turn moved on", () => {
+    const prev = makeState({
+      revision: 5,
+      turn: { id: "t-1", cursor: 2, active: true, events: [{ kind: "assistant_text", text: "a" }] },
+    });
+    const elided = (id: string, cursor: number) =>
+      makeState({ revision: 6, turn: { id, cursor, active: true, events: null } });
+
+    expect(mergeChatState(prev, elided("t-1", 3), [])).toBeNull();
+    expect(mergeChatState(prev, elided("t-2", 2), [])).toBeNull();
+    expect(mergeChatState(makeState({ revision: 5 }), elided("t-1", 2), [])).toBeNull();
+    expect(mergeChatState(null, elided("t-1", 2), [])).toBeNull();
+  });
+});
+
+describe("canSendPrompt", () => {
+  const base: Parameters<typeof canSendPrompt>[0] = {
+    state: makeState(),
+    text: "hello",
+    attachmentsCount: 0,
+    writing: false,
+    awaitingSend: false,
+    readingAttachments: 0,
+    uncertain: false,
+  };
+
+  it("allows text or attachments on an idle session", () => {
+    expect(canSendPrompt(base)).toBe(true);
+    expect(canSendPrompt({ ...base, text: "   ", attachmentsCount: 1 })).toBe(true);
+    expect(canSendPrompt({ ...base, text: "   " })).toBe(false);
+  });
+
+  it("refuses while anything is in flight or unresolved", () => {
+    const blockers: Array<Partial<typeof base>> = [
+      { state: null },
+      { writing: true },
+      { awaitingSend: true },
+      { readingAttachments: 1 },
+      { uncertain: true },
+      { state: makeState({ blocked: true }) },
+      { state: makeState({ pending: "earlier prompt" }) },
+      { state: makeState({ turn: { id: "t", cursor: 0, active: true, events: [] } }) },
+    ];
+    for (const blocker of blockers) {
+      expect(canSendPrompt({ ...base, ...blocker })).toBe(false);
+    }
+  });
+
+  it("allows sending once the previous turn is no longer active", () => {
+    const state = makeState({ turn: { id: "t", cursor: 4, active: false, events: [] } });
+    expect(canSendPrompt({ ...base, state })).toBe(true);
+  });
+});
+
+describe("emptyStateCopy", () => {
+  it("only says ready once a state has loaded", () => {
+    expect(emptyStateCopy(true, "").title).toBe("Ready to chat");
+    expect(emptyStateCopy(true, "Live event stream disconnected.").title).toBe("Ready to chat");
+    expect(emptyStateCopy(false, "")).toEqual({
+      title: "Connecting…",
+      description: "Waiting for the chat session.",
+    });
+    expect(emptyStateCopy(false, "Unauthorized")).toEqual({
+      title: "Chat unavailable",
+      description: "Unauthorized",
+    });
   });
 });

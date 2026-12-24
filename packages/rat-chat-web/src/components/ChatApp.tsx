@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  emptyStateCopy,
   extractLiveTurnView,
   mapToolStatusToPartState,
   mergeChatState,
@@ -147,8 +148,12 @@ export function ChatApp() {
         }
       },
       (err) => {
-        if (active && !stateRef.current) {
-          setLocalNotice(err.message);
+        // Report a dropped stream even after the first state has loaded;
+        // otherwise the header keeps showing the last status while nothing
+        // is updating. The next stream message clears it. An existing notice
+        // (for example an unconfirmed action) is more specific, so keep it.
+        if (active) {
+          setLocalNotice((prev) => prev || err.message);
         }
       },
     );
@@ -246,6 +251,7 @@ export function ChatApp() {
     [state?.turn],
   );
 
+  const emptyCopy = emptyStateCopy(state !== null, localNotice);
   const statusText = uncertain
     ? localNotice
     : localNotice || state?.status || "Connecting…";
@@ -281,7 +287,10 @@ export function ChatApp() {
 
           <div className="flex items-center gap-1.5 sm:gap-2">
             <Badge
+              aria-live="polite"
               className="max-w-[130px] sm:max-w-[240px] truncate rounded-full px-2 sm:px-2.5 py-0.5 text-[11px] font-normal"
+              role="status"
+              title={statusText}
               variant={uncertain ? "destructive" : "secondary"}
             >
               {isLive ? <Shimmer duration={1.4}>{statusText}</Shimmer> : statusText}
@@ -324,9 +333,9 @@ export function ChatApp() {
               !state?.pending &&
               !liveTurn && (
                 <ConversationEmptyState
-                  description="Send a prompt, attach context, or inspect tool approvals."
+                  description={emptyCopy.description}
                   icon={<MessageSquareIcon className="size-7 opacity-60" />}
-                  title="Ready to chat"
+                  title={emptyCopy.title}
                 />
               )}
 

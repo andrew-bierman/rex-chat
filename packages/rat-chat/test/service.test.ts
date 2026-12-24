@@ -401,3 +401,160 @@ describe("rat-service live multi-session discovery & controls", () => {
     expect(created.session.acp_session_id).toBe("acp-spawned-1");
   });
 });
+
+describe("rat-service failure handling", () => {
+  function liveService(root: string, extra: Parameters<typeof startChatService>[0] = {}) {
+    const sessionsDir = path.join(root, "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    return startChatService({
+      sessionsDir,
+      configPath: path.join(root, "service.json"),
+      presets: [{ id: "mock-acp", label: "Mock ACP", command: ["/usr/bin/true"] }],
+      ...extra,
+    });
+  }
+
+  async function createSession(svc: ChatService, body: Record<string, unknown>): Promise<Response> {
+    return fetch(`${svc.url}/v1/sessions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${svc.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  test("an owner that exits at once fails fast and leaves no ghost session", async () => {
+    const root = makeTempStateDir("svc-fail");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    // The socket timeout is far longer than the test timeout, so this only
+    // passes if the exit is reported rather than waited out.
+    const svc = await liveService(root, { ownerBin: "/usr/bin/false", ownerStartTimeoutMs: 60_000 });
+    cleanups.push(() => svc.stop(true));
+
+    const res = await createSession(svc, { preset_id: "mock-acp" });
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain("exited (exit code 1) before opening its socket");
+
+    expect(fs.readdirSync(path.join(root, "sessions"))).toEqual([]);
+    expect(await svc.refreshSessions()).toEqual([]);
+  });
+
+  test("a missing owner binary returns 503 and the service keeps answering", async () => {
+    const root = makeTempStateDir("svc-enoent");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const svc = await liveService(root, {
+      ownerBin: path.join(root, "no-such-owner"),
+      ownerStartTimeoutMs: 60_000,
+    });
+    cleanups.push(() => svc.stop(true));
+
+    const res = await createSession(svc, { preset_id: "mock-acp" });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain("could not run");
+    expect(fs.readdirSync(path.join(root, "sessions"))).toEqual([]);
+
+    const health = await fetch(`${svc.url}/v1/health`, {
+      headers: { Authorization: `Bearer ${svc.token}` },
+    });
+    expect(health.status).toBe(200);
+    // docs/HTTP-API.md shows `demo` on every health response, not only in demo mode.
+    expect(((await health.json()) as HealthResponse).demo).toBe(false);
+  });
+
+  test("an owner that never opens its socket times out and is cleaned up", async () => {
+    const root = makeTempStateDir("svc-timeout");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const svc = await liveService(root, {
+      spawnOwner: async () => {
+        throw new Error("Timed out waiting for owner socket");
+      },
+    });
+    cleanups.push(() => svc.stop(true));
+
+    const res = await createSession(svc, { preset_id: "mock-acp" });
+    expect(res.status).toBe(503);
+    expect(fs.readdirSync(path.join(root, "sessions"))).toEqual([]);
+  });
+
+  test("rejects a cwd that is not an existing directory before spawning", async () => {
+    const root = makeTempStateDir("svc-cwd");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    let spawned = 0;
+    const svc = await liveService(root, {
+      spawnOwner: async () => {
+        spawned += 1;
+      },
+    });
+    cleanups.push(() => svc.stop(true));
+
+    const res = await createSession(svc, { preset_id: "mock-acp", cwd: path.join(root, "nope") });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("not an existing directory");
+    expect(spawned).toBe(0);
+    expect(fs.readdirSync(path.join(root, "sessions"))).toEqual([]);
+  });
+
+  test("a malformed session id is a 400, not a 500", async () => {
+    const cfgDir = makeTempStateDir("svc-badid");
+    cleanups.push(() => fs.rmSync(cfgDir, { recursive: true, force: true }));
+    const svc = await startChatService({ demo: true, configPath: path.join(cfgDir, "service.json") });
+    cleanups.push(() => svc.stop(true));
+
+    const res = await fetch(`${svc.url}/v1/sessions/%E0%A4%A/state`, {
+      headers: { Authorization: `Bearer ${svc.token}` },
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe("Malformed session id.");
+  });
+
+  test("overlapping refreshes build one controller per session", async () => {
+    const root = makeTempStateDir("svc-race");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const mock = await bindMockOwnerToDir(path.join(root, "sessions-pre"), "acp-race");
+    fs.mkdirSync(path.join(root, "sessions"), { recursive: true });
+    fs.renameSync(path.join(root, "sessions-pre"), path.join(root, "sessions", "one"));
+    const svc = await liveService(root);
+    cleanups.push(() => svc.stop(true));
+
+    const [a, b, c] = await Promise.all([svc.refreshSessions(), svc.refreshSessions(), svc.refreshSessions()]);
+    expect(a.map((s) => s.id)).toEqual(["one"]);
+    expect(b).toEqual(a);
+    expect(c).toEqual(a);
+    expect(mock.calls.filter((call) => call.op === "discover").length).toBe(1);
+  });
+
+  test("an offline session disappears once its directory is removed", async () => {
+    const root = makeTempStateDir("svc-prune");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const svc = await liveService(root);
+    cleanups.push(() => svc.stop(true));
+
+    const offlineDir = path.join(root, "sessions", "old-chat");
+    fs.mkdirSync(offlineDir);
+    fs.writeFileSync(path.join(offlineDir, "meta.json"), JSON.stringify({ name: "Old chat" }));
+
+    const listed = await svc.refreshSessions();
+    expect(listed.map((s) => [s.id, s.status, s.active])).toEqual([["old-chat", "Offline", false]]);
+
+    fs.rmSync(offlineDir, { recursive: true, force: true });
+    expect(await svc.refreshSessions()).toEqual([]);
+  });
+
+  test("config writes replace the file whole and leave no temp files", () => {
+    const dir = makeTempStateDir("svc-atomic");
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const configPath = path.join(dir, "service.json");
+
+    const first = loadOrCreateServiceConfig(configPath);
+    const inodeBefore = fs.statSync(configPath).ino;
+    const rotated = rotateServiceToken(configPath);
+
+    expect(fs.readdirSync(dir)).toEqual(["service.json"]);
+    expect(fs.statSync(configPath).ino).not.toBe(inodeBefore);
+    expect(fs.statSync(configPath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual({
+      host_id: first.host_id,
+      token: rotated.token,
+    });
+  });
+});

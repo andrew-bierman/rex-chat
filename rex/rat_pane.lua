@@ -102,6 +102,32 @@ local function session_state_dir(block_id)
   return sessions_root_dir() .. "/" .. sanitize_block_id(block_id)
 end
 
+-- State directory for a new chat started from block_id. `rat-chat new` on a
+-- directory that already holds a journal resumes that conversation with its
+-- recorded agent and ignores the agent it was given, so a new chat needs a
+-- directory with neither a live socket nor a saved journal.
+local function fresh_state_dir(block_id)
+  local dir = session_state_dir(block_id)
+  if file_exists(dir .. "/sock") or file_exists(dir .. "/journal") then
+    dir = session_state_dir(block_id .. "-" .. tostring(os.time()))
+  end
+  return dir
+end
+
+local UUID_PATTERN = "%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-" .. string.rep("%x", 12)
+
+-- Recovers the origin block from a state directory name. Directories are
+-- named "block_<uuid>", or "block_<uuid>-<unix time>" for later chats from
+-- the same block (see fresh_state_dir). The time suffix is digits and a dash,
+-- which a loose hex-and-dash match would fold into the block ID; the owner
+-- then refuses to reopen because the origin differs from the saved binding.
+local function origin_block_from_state_id(id)
+  local uuid = id:match("^block_(" .. UUID_PATTERN .. ")$")
+    or id:match("^block_(" .. UUID_PATTERN .. ")%-%d+$")
+    or id:match("^block_([%x%-]+)")
+  return uuid and ("block:" .. uuid) or nil
+end
+
 local BUILTIN_AGENTS = {
   { key = "agy", title = "+ New Antigravity (agy) ACP Chat", bin = "agy", args = { "acp" }, processes = { "agy" } },
   { key = "claude", title = "+ New Claude ACP Chat", bin = "claude-agent-acp", args = {}, processes = { "claude" } },
@@ -672,7 +698,7 @@ return function(options)
         end
       end
       if type(agent_cmd) ~= "table" or #agent_cmd == 0 then
-        error("No ACP agent found for rex_chat_new; install opencode, claude, codex, or agy, or pass opts.agent", 0)
+        error("No ACP agent found for rex_chat_new; install opencode, claude-agent-acp, codex-acp, or agy, or pass opts.agent", 0)
       end
     end
     local command = { bin, action, args.state }
@@ -783,10 +809,7 @@ return function(options)
       item_actions[id] = {
         action = "open",
         state = s.state_dir,
-        origin_block = (function()
-          local uuid = s.id:match("^block_([%x%-]+)")
-          return uuid and ("block:" .. uuid) or nil
-        end)(),
+        origin_block = origin_block_from_state_id(s.id),
       }
     end
 
@@ -831,10 +854,7 @@ return function(options)
         local cmd = resolve_agent_command(preset.key)
         if cmd then
           local id = "new:" .. preset.key
-          local state_dir = session_state_dir(ctx.block_id)
-          if file_exists(state_dir .. "/sock") or file_exists(state_dir .. "/journal") then
-            state_dir = session_state_dir(ctx.block_id .. "-" .. tostring(os.time()))
-          end
+          local state_dir = fresh_state_dir(ctx.block_id)
           items[#items + 1] = {
             id = id,
             title = preset.title,
@@ -855,10 +875,7 @@ return function(options)
       local cmd = copy_command_with_resolved_bin(custom.command)
       if cmd then
         local id = "new:" .. custom.key
-        local state_dir = session_state_dir(ctx.block_id)
-        if file_exists(state_dir .. "/sock") then
-          state_dir = session_state_dir(ctx.block_id .. "-" .. tostring(os.time()))
-        end
+        local state_dir = fresh_state_dir(ctx.block_id)
         items[#items + 1] = {
           id = id,
           title = custom.title,
@@ -876,10 +893,7 @@ return function(options)
 
     if type(options.agent) == "table" and #options.agent > 0 then
       local id = "new:configured"
-      local state_dir = session_state_dir(ctx.block_id)
-      if file_exists(state_dir .. "/sock") then
-        state_dir = session_state_dir(ctx.block_id .. "-" .. tostring(os.time()))
-      end
+      local state_dir = fresh_state_dir(ctx.block_id)
       items[#items + 1] = {
         id = id,
         title = "+ New Configured ACP Chat (" .. (basename(options.agent[1]) or options.agent[1]) .. ")",

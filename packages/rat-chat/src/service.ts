@@ -47,6 +47,8 @@ export interface ChatServiceOptions {
   keepaliveMs?: number;
   rexEndpoint?: string;
   spawnOwner?: (params: SpawnOwnerParams) => Promise<void>;
+  /** How long to wait for a spawned owner's socket before giving up. */
+  ownerStartTimeoutMs?: number;
 }
 
 export interface ChatService {
@@ -108,9 +110,16 @@ async function readJsonBody(req: Request, maxBytes: number): Promise<Record<stri
   return parsed as Record<string, unknown>;
 }
 
-async function waitForSocket(socketPath: string, timeoutMs = 10_000): Promise<void> {
+async function waitForSocket(
+  socketPath: string,
+  timeoutMs = 10_000,
+  cancelled: () => boolean = () => false,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (cancelled()) {
+      return;
+    }
     if (fs.existsSync(socketPath)) {
       return;
     }
@@ -155,6 +164,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
   const keepaliveMs = options.keepaliveMs ?? 15_000;
   const demoStepMs = options.demoStepMs ?? 40;
   const ownerBin = options.ownerBin ?? process.env.RAT_REX_OWNER ?? "rat-rex-owner";
+  const ownerStartTimeoutMs = options.ownerStartTimeoutMs ?? 10_000;
   const sessionsDir = path.resolve(options.sessionsDir ?? defaultSessionsDir());
   const hostname = os.hostname();
   const rexEndpoint = options.rexEndpoint ?? `local://${hostname}`;
@@ -198,16 +208,38 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     }
   }
 
-  async function refreshSessions(): Promise<SessionSummary[]> {
+  // Concurrent callers share one scan. Without this, two overlapping scans both
+  // miss the controller map, each build a controller for the same session, and
+  // the second overwrites the first while clients are still bound to it.
+  let refreshInFlight: Promise<SessionSummary[]> | null = null;
+
+  function refreshSessions(): Promise<SessionSummary[]> {
+    if (!refreshInFlight) {
+      refreshInFlight = scanSessions().finally(() => {
+        refreshInFlight = null;
+      });
+    }
+    return refreshInFlight;
+  }
+
+  async function scanSessions(): Promise<SessionSummary[]> {
     if (!demo && fs.existsSync(sessionsDir)) {
-      let entries: fs.Dirent[] = [];
+      let entries: fs.Dirent[] | null = null;
       try {
         entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
       } catch {
-        entries = [];
+        entries = null;
       }
 
-      for (const entry of entries) {
+      if (entries) {
+        // Forget offline sessions whose directory has been removed.
+        const present = new Set(entries.map((entry) => entry.name));
+        for (const id of inactiveSummaries.keys()) {
+          if (!present.has(id)) inactiveSummaries.delete(id);
+        }
+      }
+
+      for (const entry of entries ?? []) {
         const id = entry.name;
         const stateDir = path.join(sessionsDir, id);
         let isDir = entry.isDirectory();
@@ -238,7 +270,8 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
             });
             try {
               await ownerCtrl.init();
-              controllers.set(id, ownerCtrl);
+              // createSession may have registered this session while init ran.
+              if (!controllers.has(id)) controllers.set(id, ownerCtrl);
             } catch {
               // Socket exists but owner isn't reachable yet; expose inactive fallback below
               let mtimeIso = new Date().toISOString();
@@ -315,8 +348,38 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         PATH: buildAugmentedPath(),
       },
     });
+    // A missing binary or bad cwd surfaces as an "error" event; with no listener
+    // that is an uncaught exception. An owner that rejects its arguments exits
+    // at once. Report both right away instead of waiting out the socket timeout.
+    let settled = false;
+    const failed = new Promise<never>((_, reject) => {
+      child.once("error", (err) => {
+        reject(new Error(`could not run ${ownerBin}: ${err.message}`));
+      });
+      child.once("exit", (code, signal) => {
+        const status = signal !== null ? `signal ${signal}` : `exit code ${code ?? 1}`;
+        reject(new Error(`${ownerBin} exited (${status}) before opening its socket`));
+      });
+    });
+    failed.catch(() => {
+      // The owner exiting after startup is not a spawn failure.
+    });
     child.unref();
-    await waitForSocket(path.join(params.stateDir, "sock"));
+    try {
+      await Promise.race([
+        waitForSocket(path.join(params.stateDir, "sock"), ownerStartTimeoutMs, () => settled),
+        failed,
+      ]);
+    } catch (err) {
+      try {
+        child.kill();
+      } catch {
+        // already gone
+      }
+      throw err;
+    } finally {
+      settled = true;
+    }
   }
 
   async function createSession(payload: Record<string, unknown>): Promise<Response> {
@@ -364,6 +427,18 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       return jsonResponse(201, body);
     }
 
+    if (cwd !== undefined) {
+      let cwdIsDir = false;
+      try {
+        cwdIsDir = fs.statSync(cwd).isDirectory();
+      } catch {
+        cwdIsDir = false;
+      }
+      if (!cwdIsDir) {
+        return jsonResponse(400, { error: `cwd "${cwd}" is not an existing directory.` });
+      }
+    }
+
     const id = `chat-${crypto.randomUUID().slice(0, 8)}`;
     const stateDir = path.join(sessionsDir, id);
     const name = customName ?? `${preset.label}`;
@@ -378,6 +453,9 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       await spawnOwnerProcess({ id, stateDir, preset, cwd });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      // Nothing is serving this directory; leaving it would list a session
+      // that can never be opened.
+      fs.rmSync(stateDir, { recursive: true, force: true });
       return jsonResponse(503, { error: `Failed to start session owner: ${msg}` });
     }
 
@@ -597,7 +675,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
           hostname,
           rex_endpoint: rexEndpoint,
           presets: toPublicPresets(presets),
-          ...(demo ? { demo: true } : {}),
+          demo,
         };
         return jsonResponse(200, health);
       }
@@ -624,7 +702,12 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
 
       const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/(state|events|send|permission|stop)$/);
       if (sessionMatch) {
-        const sessionId = decodeURIComponent(sessionMatch[1]);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(sessionMatch[1]);
+        } catch {
+          return jsonResponse(400, { error: "Malformed session id." });
+        }
         const action = sessionMatch[2];
         const ctrl = await resolveController(sessionId);
         if (!ctrl) {

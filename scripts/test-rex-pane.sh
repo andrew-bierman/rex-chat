@@ -235,6 +235,7 @@ local view_tree = {
 }
 local pick_requests = {}
 local next_pick = nil
+local extra_saved_sessions = ""
 
 rex = {
   action = function(spec) actions[spec.name] = spec end,
@@ -261,7 +262,7 @@ rex = {
   },
   exec = function(argv, opts)
     if argv[1] == "ls" then
-      return { stdout = "existing_session\n", status = 0 }, nil
+      return { stdout = "existing_session\n" .. extra_saved_sessions, status = 0 }, nil
     end
     if argv[1] == "ps" then
       return {
@@ -459,6 +460,61 @@ for _, item in ipairs(pick_requests[1].items) do
   end
 end
 assert(has_custom_pick, "expected + New MyAgent ACP Chat in picker")
+
+-- 5f: "+ New" for a custom or configured agent must not reuse a directory that
+-- holds a saved journal: `rat-chat new` would resume that conversation with
+-- its old agent instead of starting the one that was picked.
+local function flag_value(command, flag)
+  for i, part in ipairs(command) do
+    if part == flag then return command[i + 1] end
+  end
+  return nil
+end
+local sessions_root = scratch .. "/xdg_data/rat-chat/sessions"
+local saved_dir = sessions_root .. "/block_shell"
+os.execute("mkdir -p '" .. saved_dir .. "' && : > '" .. saved_dir .. "/journal'")
+rat_pane({
+  agent = { "configured-acp" },
+  agents = {
+    { key = "myagent", name = "MyAgent", command = { "my-acp-bin", "--serve" }, process = "my-tui" },
+  },
+})
+for _, pick in ipairs({ "new:myagent", "new:configured", "new:opencode" }) do
+  next_pick = pick
+  actions.rex_chat.run({ session_id = "s1", block_id = "block:shell" }, {})
+  local cmd_new = calls[#calls].params.layout.block.options.command
+  assert(cmd_new[2] == "new", pick .. ": expected new, got " .. tostring(cmd_new[2]))
+  assert(cmd_new[3] ~= saved_dir, pick .. ": reused a state dir that holds a saved journal")
+  assert(cmd_new[3]:match("^" .. saved_dir:gsub("%p", "%%%0") .. "%-%d+$"),
+    pick .. ": expected a timestamped state dir, got " .. tostring(cmd_new[3]))
+end
+os.execute("rm -rf '" .. saved_dir .. "'")
+
+-- 5g: reopening a later chat from the same block keeps the block's own ID as
+-- origin. Its directory is "block_<uuid>-<unix time>"; folding the time into
+-- the ID makes the owner refuse the saved binding.
+local uuid = "01a2aa55-6d0f-79a0-8c8b-236aef894326"
+local reopen_cases = {
+  ["block_" .. uuid] = "block:" .. uuid,
+  ["block_" .. uuid .. "-1766600000"] = "block:" .. uuid,
+}
+for name in pairs(reopen_cases) do
+  os.execute("mkdir -p '" .. sessions_root .. "/" .. name .. "' && : > '" .. sessions_root .. "/" .. name .. "/journal'")
+end
+for name in pairs(reopen_cases) do
+  extra_saved_sessions = extra_saved_sessions .. name .. "\n"
+end
+for name, expected_origin in pairs(reopen_cases) do
+  next_pick = "reopen:" .. sessions_root .. "/" .. name
+  actions.rex_chat.run({ session_id = "s1", block_id = "block:shell" }, {})
+  local cmd_reopen = calls[#calls].params.layout.block.options.command
+  assert(cmd_reopen[2] == "open" and cmd_reopen[3] == sessions_root .. "/" .. name,
+    name .. ": expected open of the saved dir, got " .. tostring(cmd_reopen[2]) .. " " .. tostring(cmd_reopen[3]))
+  assert(flag_value(cmd_reopen, "--origin-block") == expected_origin,
+    name .. ": expected origin " .. expected_origin .. ", got " .. tostring(flag_value(cmd_reopen, "--origin-block")))
+end
+next_pick = nil
+extra_saved_sessions = ""
 LUA
 echo "PASS: rex_chat focus detection, sock attach, picker, placement, and --theme"
 

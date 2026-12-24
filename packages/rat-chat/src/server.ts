@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import { createAssetResolver } from "./assets";
+import { toOwnerAttachments } from "./attachments";
+import { PRE_SEND_ERRORS } from "./session-controller";
 import {
   OwnerClient,
   OwnerError,
@@ -19,13 +21,6 @@ const PERMISSION_LABELS: Record<string, string> = {
   reject_once: "Reject once",
   reject_always: "Always reject",
 };
-
-const PRE_SEND_ERRORS = new Set([
-  "Invalid ACP attachment",
-  "Invalid ACP prompt",
-  "Agent does not support embedded file context",
-  "Agent does not support prompt images",
-]);
 
 export interface OfferItem {
   turn_id: string;
@@ -453,10 +448,9 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         if (attachmentList.length > 8) {
           return jsonResponse(400, { error: "Attach at most 8 items." });
         }
-        for (const item of attachmentList) {
-          if (!item || typeof item !== "object" || Array.isArray(item)) {
-            return jsonResponse(400, { error: "Invalid attachment item." });
-          }
+        const converted = toOwnerAttachments(attachmentList);
+        if (!converted.ok) {
+          return jsonResponse(400, { error: converted.error });
         }
         if (text.trim().length === 0 && attachmentList.length === 0) {
           return jsonResponse(400, { error: "Enter a message or attach a file." });
@@ -483,7 +477,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
 
         // Dispatch owner.submit in background so SSE stays unblocked
         void owner
-          .submit(text, attachmentList.length > 0 ? attachmentList : undefined)
+          .submit(text, converted.attachments.length > 0 ? converted.attachments : undefined)
           .then(
             async (envelope) => {
               pending = null;
