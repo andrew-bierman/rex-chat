@@ -13,7 +13,10 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("rat-wire-{}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
@@ -46,7 +49,9 @@ fn stdio_v1_creates_once_replays_and_resumes_the_saved_session() {
     let fixture = Fixture::new();
     let path = fixture.0.join("session");
     let origin = RexOrigin {
-        host: "host".into(), session: "rex-session".into(), pane: "original-pane".into(),
+        host: "host".into(),
+        session: "rex-session".into(),
+        pane: "original-pane".into(),
     };
     let mut owner = Session::create(&path, origin.clone(), fixture.adapter("create")).unwrap();
     owner.submit("one").unwrap();
@@ -74,8 +79,12 @@ fn stdio_v1_creates_once_replays_and_resumes_the_saved_session() {
 
     let before = fs::read(&path).unwrap();
     let unsupported = Session::reopen(&path, origin.clone(), fixture.adapter("unsupported"))
-        .err().expect("unsupported resume must fail");
-    assert_eq!(unsupported.to_string(), "The agent does not advertise ACP session/resume or session/load");
+        .err()
+        .expect("unsupported resume must fail");
+    assert_eq!(
+        unsupported.to_string(),
+        "The agent does not advertise ACP session/resume or session/load"
+    );
     assert!(matches!(
         Session::reopen(&path, origin.clone(), fixture.adapter("reject")),
         Err(Failure::ResumeUnavailable)
@@ -89,12 +98,23 @@ fn stdio_v1_creates_once_replays_and_resumes_the_saved_session() {
     assert_eq!(
         fixture.audit().lines().collect::<Vec<_>>(),
         [
-            "spawn:create", "initialize:1", "session/new",
-            "session/prompt:saved-acp-session:one", "session/prompt:saved-acp-session:two",
-            "spawn:resume", "initialize:1", "session/resume:saved-acp-session",
-            "session/prompt:saved-acp-session:three", "spawn:unsupported", "initialize:1",
-            "spawn:reject", "initialize:1", "session/resume:saved-acp-session",
-            "spawn:load-reject", "initialize:1", rejected_load.as_str(),
+            "spawn:create",
+            "initialize:1",
+            "session/new",
+            "session/prompt:saved-acp-session:one",
+            "session/prompt:saved-acp-session:two",
+            "spawn:resume",
+            "initialize:1",
+            "session/resume:saved-acp-session",
+            "session/prompt:saved-acp-session:three",
+            "spawn:unsupported",
+            "initialize:1",
+            "spawn:reject",
+            "initialize:1",
+            "session/resume:saved-acp-session",
+            "spawn:load-reject",
+            "initialize:1",
+            rejected_load.as_str(),
         ]
     );
 }

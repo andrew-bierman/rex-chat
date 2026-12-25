@@ -40,8 +40,9 @@ export function mergeChatState(
   const nextCompleted = [...completedTurns];
   const historyFrom = incoming.history_from ?? 0;
   if (historyFrom <= nextCompleted.length) {
-    const startIdx = nextCompleted.length - historyFrom;
-    nextCompleted.push(...incoming.history.slice(startIdx));
+    // The incoming turns are authoritative, not just longer: a mirrored
+    // terminal revises its last reply as it grows and drops turns that scroll off.
+    nextCompleted.splice(historyFrom, Infinity, ...incoming.history);
   }
 
   let nextTurn = incoming.turn;
@@ -66,6 +67,20 @@ export function mergeChatState(
     },
     completedTurns: nextCompleted,
   };
+}
+
+/**
+ * Whether the state already holds the outcome of a send the server accepted at
+ * `acceptedRevision`. The stream can deliver that outcome before the POST
+ * response arrives, in which case the response itself is discarded as stale.
+ */
+export function isSendSettled(state: ChatState | null, acceptedRevision: number): boolean {
+  return (
+    state !== null &&
+    state.revision >= acceptedRevision &&
+    Boolean(state.submission) &&
+    state.pending === null
+  );
 }
 
 export function mapToolStatusToPartState(status?: string): ToolUIPart["state"] {

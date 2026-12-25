@@ -1,12 +1,14 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildAugmentedPath } from "./cli";
+import { canPushSnapshot, parseRequestUrl } from "./http";
+import { expandHome } from "./attachments";
 import { OwnerClient, RICH_REQUEST_LIMIT } from "./owner";
 import { DEMO_PRESETS, DemoSessionController, createDemoSessions } from "./demo-session";
-import { authorizeBearer, loadOrCreateServiceConfig } from "./service-auth";
+import { authorizeBearer, formatHostUrl, loadOrCreateServiceConfig, watchServiceToken } from "./service-auth";
 import { discoverHostPresets, toPublicPresets } from "./service-presets";
 import type {
   CreateSessionResponse,
@@ -47,7 +49,9 @@ export interface ChatServiceOptions {
   keepaliveMs?: number;
   rexEndpoint?: string;
   spawnOwner?: (params: SpawnOwnerParams) => Promise<void>;
-  /** How long to wait for a spawned owner's socket before giving up. */
+  /** How often to poll sessions while a client is on `/v1/events`. */
+  hostPollMs?: number;
+  /** How long to wait for a spawned owner and its agent before giving up. */
   ownerStartTimeoutMs?: number;
 }
 
@@ -110,22 +114,22 @@ async function readJsonBody(req: Request, maxBytes: number): Promise<Record<stri
   return parsed as Record<string, unknown>;
 }
 
-async function waitForSocket(
-  socketPath: string,
-  timeoutMs = 10_000,
-  cancelled: () => boolean = () => false,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (cancelled()) {
-      return;
-    }
-    if (fs.existsSync(socketPath)) {
-      return;
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`Timed out waiting for owner socket at ${socketPath}`);
+/** How long one unresponsive owner may hold up a session list. */
+const OWNER_PROBE_TIMEOUT_MS = 1_500;
+
+async function settleWithin(work: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    work.catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+interface OwnerProcess {
+  kill(): void;
 }
 
 interface SessionMeta {
@@ -164,7 +168,8 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
   const keepaliveMs = options.keepaliveMs ?? 15_000;
   const demoStepMs = options.demoStepMs ?? 40;
   const ownerBin = options.ownerBin ?? process.env.RAT_REX_OWNER ?? "rat-rex-owner";
-  const ownerStartTimeoutMs = options.ownerStartTimeoutMs ?? 10_000;
+  const ownerStartTimeoutMs = options.ownerStartTimeoutMs ?? 30_000;
+  const hostPollMs = options.hostPollMs ?? 1_000;
   const sessionsDir = path.resolve(options.sessionsDir ?? defaultSessionsDir());
   const hostname = os.hostname();
   const rexEndpoint = options.rexEndpoint ?? `local://${hostname}`;
@@ -174,6 +179,12 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       ? { host_id: options.hostId, token: options.token }
       : loadOrCreateServiceConfig(options.configPath);
   const token = options.token ?? config.token;
+  // `rat-service token --rotate` runs in another process; without this the old
+  // token would keep working until the service restarts.
+  const currentToken =
+    options.token === undefined && "configPath" in config
+      ? watchServiceToken(config.configPath, token)
+      : () => token;
   const hostId = options.hostId ?? config.host_id;
 
   const presets: PresetConfig[] = options.presets
@@ -183,12 +194,13 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       : discoverHostPresets(options.customPresetsFile);
 
   let hostLocation: SessionLocation = {
-    endpoint: `http://${host}:${options.port ?? 0}`,
+    endpoint: formatHostUrl(host, options.port ?? 0),
     host_id: hostId,
   };
 
   const controllers = new Map<string, SessionController>();
   const inactiveSummaries = new Map<string, SessionSummary>();
+  const creating = new Set<string>();
   const hostSseListeners = new Set<(event: HostSseEvent) => void>();
   let demoCreatedSeq = 0;
 
@@ -222,100 +234,101 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     return refreshInFlight;
   }
 
-  async function scanSessions(): Promise<SessionSummary[]> {
-    if (!demo && fs.existsSync(sessionsDir)) {
-      let entries: fs.Dirent[] | null = null;
-      try {
-        entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
-      } catch {
-        entries = null;
-      }
+  function offlineSummary(id: string, stateDir: string): SessionSummary {
+    const meta = readSessionMeta(stateDir);
+    let mtimeIso = new Date().toISOString();
+    try {
+      mtimeIso = fs.statSync(stateDir).mtime.toISOString();
+    } catch {
+      // ignore
+    }
+    return {
+      id,
+      name: meta.name ?? id,
+      ...(meta.cwd ? { cwd: meta.cwd } : {}),
+      acp_session_id: meta.acp_session_id ?? "",
+      status: "Offline",
+      blocked: false,
+      pending_permissions: 0,
+      last_activity_at: meta.created_at ?? mtimeIso,
+      preview: meta.preview ?? "",
+      active: false,
+      location: { ...hostLocation },
+    };
+  }
 
-      if (entries) {
-        // Forget offline sessions whose directory has been removed.
-        const present = new Set(entries.map((entry) => entry.name));
+  function listStateDirs(): string[] | null {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+    }
+    return entries
+      .filter((entry) => {
+        if (entry.isDirectory()) return true;
+        if (!entry.isSymbolicLink()) return false;
+        try {
+          return fs.statSync(path.join(sessionsDir, entry.name)).isDirectory();
+        } catch {
+          return false;
+        }
+      })
+      .map((entry) => entry.name);
+  }
+
+  async function scanSession(id: string): Promise<void> {
+    // createSession registers its own controller once the owner is up.
+    if (creating.has(id)) return;
+    const stateDir = path.join(sessionsDir, id);
+    const existing = controllers.get(id);
+    if (existing) {
+      // Nothing else polls a session that no client is streaming. An owner
+      // that hangs must not hold up the whole list.
+      await settleWithin(existing.sync(), OWNER_PROBE_TIMEOUT_MS);
+      return;
+    }
+    if (!fs.existsSync(path.join(stateDir, "sock"))) {
+      if (fs.existsSync(path.join(stateDir, "meta.json"))) {
+        inactiveSummaries.set(id, offlineSummary(id, stateDir));
+      }
+      return;
+    }
+    const meta = readSessionMeta(stateDir);
+    const ctrl = new OwnerSessionController({
+      id,
+      name: meta.name ?? id,
+      cwd: meta.cwd,
+      owner: new OwnerClient(stateDir),
+      hostLocation,
+      onHostEvent: broadcastHostEvent,
+    });
+    try {
+      await ctrl.init({ timeoutMs: OWNER_PROBE_TIMEOUT_MS });
+      controllers.set(id, ctrl);
+      inactiveSummaries.delete(id);
+    } catch {
+      // The socket exists but its owner is not reachable.
+      inactiveSummaries.set(id, offlineSummary(id, stateDir));
+    }
+  }
+
+  async function scanSessions(): Promise<SessionSummary[]> {
+    if (!demo) {
+      const ids = listStateDirs();
+      if (ids) {
+        // Forget sessions whose directory has been removed.
+        const present = new Set(ids);
         for (const id of inactiveSummaries.keys()) {
           if (!present.has(id)) inactiveSummaries.delete(id);
         }
-      }
-
-      for (const entry of entries ?? []) {
-        const id = entry.name;
-        const stateDir = path.join(sessionsDir, id);
-        let isDir = entry.isDirectory();
-        if (!isDir && entry.isSymbolicLink()) {
-          try {
-            isDir = fs.statSync(stateDir).isDirectory();
-          } catch {
-            isDir = false;
+        for (const [id, ctrl] of controllers) {
+          if (!present.has(id)) {
+            controllers.delete(id);
+            ctrl.dispose();
           }
         }
-        if (!isDir) continue;
-        const sockPath = path.join(stateDir, "sock");
-        const hasSock = fs.existsSync(sockPath);
-        const meta = readSessionMeta(stateDir);
-
-        if (hasSock) {
-          inactiveSummaries.delete(id);
-          let ctrl = controllers.get(id);
-          if (!ctrl) {
-            const owner = new OwnerClient(stateDir);
-            const ownerCtrl = new OwnerSessionController({
-              id,
-              name: meta.name ?? id,
-              cwd: meta.cwd,
-              owner,
-              hostLocation,
-              onHostEvent: broadcastHostEvent,
-            });
-            try {
-              await ownerCtrl.init();
-              // createSession may have registered this session while init ran.
-              if (!controllers.has(id)) controllers.set(id, ownerCtrl);
-            } catch {
-              // Socket exists but owner isn't reachable yet; expose inactive fallback below
-              let mtimeIso = new Date().toISOString();
-              try {
-                mtimeIso = fs.statSync(stateDir).mtime.toISOString();
-              } catch {
-                // ignore
-              }
-              inactiveSummaries.set(id, {
-                id,
-                name: meta.name ?? id,
-                ...(meta.cwd ? { cwd: meta.cwd } : {}),
-                acp_session_id: meta.acp_session_id ?? "",
-                status: "Offline",
-                blocked: false,
-                pending_permissions: 0,
-                last_activity_at: meta.created_at ?? mtimeIso,
-                preview: meta.preview ?? "",
-                active: false,
-                location: { ...hostLocation },
-              });
-            }
-          }
-        } else if (!controllers.has(id) && fs.existsSync(path.join(stateDir, "meta.json"))) {
-          let mtimeIso = new Date().toISOString();
-          try {
-            mtimeIso = fs.statSync(stateDir).mtime.toISOString();
-          } catch {
-            // ignore
-          }
-          inactiveSummaries.set(id, {
-            id,
-            name: meta.name ?? id,
-            ...(meta.cwd ? { cwd: meta.cwd } : {}),
-            acp_session_id: meta.acp_session_id ?? "",
-            status: "Offline",
-            blocked: false,
-            pending_permissions: 0,
-            last_activity_at: meta.created_at ?? mtimeIso,
-            preview: meta.preview ?? "",
-            active: false,
-            location: { ...hostLocation },
-          });
-        }
+        await Promise.all(ids.map((id) => scanSession(id)));
       }
     }
 
@@ -332,53 +345,83 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     return list;
   }
 
-  async function spawnOwnerProcess(params: SpawnOwnerParams): Promise<void> {
+  /** Starts the owner and resolves once it answers, which is after its agent has a session. */
+  async function startOwner(params: SpawnOwnerParams, owner: OwnerClient): Promise<OwnerProcess> {
     if (options.spawnOwner) {
       await options.spawnOwner(params);
-      return;
+      return { kill: () => {} };
     }
     fs.mkdirSync(params.stateDir, { recursive: true, mode: 0o700 });
-    const args = [params.stateDir, "create", ...params.preset.command];
-    const child = spawn(ownerBin, args, {
-      cwd: params.cwd ?? params.preset.default_cwd ?? os.homedir(),
-      detached: true,
-      stdio: "ignore",
-      env: {
-        ...process.env,
-        PATH: buildAugmentedPath(),
-      },
-    });
+    const stderrPath = path.join(params.stateDir, "owner.stderr.log");
+    const stderrFd = fs.openSync(stderrPath, "w", 0o600);
+    let child: ChildProcess;
+    try {
+      child = spawn(ownerBin, [params.stateDir, "create", ...params.preset.command], {
+        cwd: params.cwd ?? os.homedir(),
+        detached: true,
+        stdio: ["ignore", "ignore", stderrFd],
+        env: {
+          ...process.env,
+          PATH: buildAugmentedPath(),
+        },
+      });
+    } finally {
+      fs.closeSync(stderrFd);
+    }
+    const stderrDetail = (): string => {
+      try {
+        const detail = fs.readFileSync(stderrPath, "utf8").trim();
+        return detail ? `: ${detail.slice(-500)}` : "";
+      } catch {
+        return "";
+      }
+    };
     // A missing binary or bad cwd surfaces as an "error" event; with no listener
-    // that is an uncaught exception. An owner that rejects its arguments exits
-    // at once. Report both right away instead of waiting out the socket timeout.
-    let settled = false;
+    // that is an uncaught exception. An owner that rejects its arguments, or
+    // whose agent refuses a session, exits. Report both right away.
     const failed = new Promise<never>((_, reject) => {
       child.once("error", (err) => {
         reject(new Error(`could not run ${ownerBin}: ${err.message}`));
       });
       child.once("exit", (code, signal) => {
         const status = signal !== null ? `signal ${signal}` : `exit code ${code ?? 1}`;
-        reject(new Error(`${ownerBin} exited (${status}) before opening its socket`));
+        reject(new Error(`${ownerBin} exited (${status}) before opening its socket${stderrDetail()}`));
       });
     });
     failed.catch(() => {
       // The owner exiting after startup is not a spawn failure.
     });
     child.unref();
-    try {
-      await Promise.race([
-        waitForSocket(path.join(params.stateDir, "sock"), ownerStartTimeoutMs, () => settled),
-        failed,
-      ]);
-    } catch (err) {
+    const kill = () => {
       try {
         child.kill();
       } catch {
         // already gone
       }
+    };
+
+    // The socket appears before the agent has a session, so its existence does
+    // not mean the owner is ready. Only an answer does.
+    const deadline = Date.now() + ownerStartTimeoutMs;
+    try {
+      for (;;) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for the agent to start${stderrDetail()}`);
+        }
+        const ready = await Promise.race([
+          owner.discover({ timeoutMs: remaining }).then(
+            () => true,
+            () => false,
+          ),
+          failed,
+        ]);
+        if (ready) return { kill };
+        await Promise.race([new Promise((r) => setTimeout(r, 50)), failed]);
+      }
+    } catch (err) {
+      kill();
       throw err;
-    } finally {
-      settled = true;
     }
   }
 
@@ -397,9 +440,15 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       return jsonResponse(400, { error: `Unknown preset_id "${presetId}".` });
     }
 
+    for (const field of ["cwd", "name"] as const) {
+      if (payload[field] !== undefined && payload[field] !== null && typeof payload[field] !== "string") {
+        return jsonResponse(400, { error: `${field} must be a string.` });
+      }
+    }
+
     const cwd =
       typeof payload.cwd === "string" && payload.cwd.trim().length > 0
-        ? payload.cwd.trim()
+        ? expandHome(payload.cwd.trim())
         : preset.default_cwd;
     const customName =
       typeof payload.name === "string" && payload.name.trim().length > 0
@@ -428,6 +477,9 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     }
 
     if (cwd !== undefined) {
+      if (!path.isAbsolute(cwd)) {
+        return jsonResponse(400, { error: `cwd "${cwd}" must be an absolute path.` });
+      }
       let cwdIsDir = false;
       try {
         cwdIsDir = fs.statSync(cwd).isDirectory();
@@ -442,23 +494,6 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     const id = `chat-${crypto.randomUUID().slice(0, 8)}`;
     const stateDir = path.join(sessionsDir, id);
     const name = customName ?? `${preset.label}`;
-    writeSessionMeta(stateDir, {
-      name,
-      cwd,
-      preset_id: preset.id,
-      created_at: new Date().toISOString(),
-    });
-
-    try {
-      await spawnOwnerProcess({ id, stateDir, preset, cwd });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      // Nothing is serving this directory; leaving it would list a session
-      // that can never be opened.
-      fs.rmSync(stateDir, { recursive: true, force: true });
-      return jsonResponse(503, { error: `Failed to start session owner: ${msg}` });
-    }
-
     const owner = new OwnerClient(stateDir);
     const ctrl = new OwnerSessionController({
       id,
@@ -468,14 +503,31 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       hostLocation,
       onHostEvent: broadcastHostEvent,
     });
+    // Keep a concurrent scan from building a second controller for this session.
+    creating.add(id);
+    let ownerProcess: OwnerProcess | null = null;
     try {
+      writeSessionMeta(stateDir, {
+        name,
+        cwd,
+        preset_id: preset.id,
+        created_at: new Date().toISOString(),
+      });
+      ownerProcess = await startOwner({ id, stateDir, preset, cwd }, owner);
       await ctrl.init();
+      controllers.set(id, ctrl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse(503, { error: `Failed to connect to session owner: ${msg}` });
+      // Leave neither an owner nobody can reach nor a session that can never
+      // be opened.
+      ownerProcess?.kill();
+      ctrl.dispose();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+      return jsonResponse(503, { error: `Failed to start session owner: ${msg}` });
+    } finally {
+      creating.delete(id);
     }
 
-    controllers.set(id, ctrl);
     const summary = ctrl.summary(hostLocation);
     const body: CreateSessionResponse = {
       session: summary,
@@ -496,6 +548,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     let closed = false;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     const encoder = new TextEncoder();
+    const streamToken = currentToken();
 
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -526,6 +579,11 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         keepaliveTimer = setInterval(() => {
           if (closed) return;
           try {
+            if (currentToken() !== streamToken) {
+              cleanup();
+              controller.close();
+              return;
+            }
             controller.enqueue(encoder.encode(": keepalive\n\n"));
           } catch {
             cleanup();
@@ -553,6 +611,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     let wakeResolve: (() => void) | null = null;
     let unsubscribe: (() => void) | null = null;
+    const streamToken = currentToken();
 
     const cleanup = () => {
       if (closed) return;
@@ -585,7 +644,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         let lastSig = "";
 
         const pushSnapshot = () => {
-          if (closed) return;
+          if (closed || !canPushSnapshot(controller)) return;
           const snap = ctrl.snapshot();
           const sig = stateSignature(snap);
           if (sig !== lastSig) {
@@ -607,9 +666,16 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
           while (!closed) {
             try {
               await ctrl.sync();
-              pushSnapshot();
             } catch {
-              // Keep stream alive across transient poll failures
+              // Keep the stream alive. A lost owner changes the state too, so
+              // the client still needs the snapshot below.
+            }
+            pushSnapshot();
+            // The session was removed, or its token was rotated away.
+            if (controllers.get(ctrl.id) !== ctrl || currentToken() !== streamToken) {
+              cleanup();
+              controller.close();
+              break;
             }
             if (closed) break;
             const snap = ctrl.snapshot();
@@ -655,15 +721,18 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     hostname: host,
     port: options.port ?? 0,
     idleTimeout: 255,
+    development: false,
+    error: () => jsonResponse(500, { error: "Internal error." }),
     async fetch(req) {
-      const url = new URL(req.url);
+      const url = parseRequestUrl(req);
+      if (!url) return jsonResponse(400, { error: "Malformed request URL or Host header." });
       const pathname = url.pathname;
 
       if (!pathname.startsWith("/v1/")) {
         return jsonResponse(404, { error: "Not found." });
       }
 
-      const auth = authorizeBearer(req, token);
+      const auth = authorizeBearer(req, currentToken());
       if (!auth.ok) {
         return jsonResponse(auth.status, { error: auth.error });
       }
@@ -766,11 +835,17 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
   });
 
   const actualPort = server.port ?? 0;
-  const baseUrl = `http://${host}:${actualPort}`;
+  const baseUrl = formatHostUrl(host, actualPort);
   hostLocation = {
     endpoint: baseUrl,
     host_id: hostId,
   };
+
+  // Controllers only move when something syncs them. A client that watches just
+  // the host stream would otherwise never hear that a session needs permission.
+  const hostPollTimer = setInterval(() => {
+    if (!demo && hostSseListeners.size > 0) void refreshSessions().catch(() => {});
+  }, hostPollMs);
 
   if (!demo) {
     await refreshSessions().catch(() => {});
@@ -790,6 +865,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       }
       controllers.clear();
       hostSseListeners.clear();
+      clearInterval(hostPollTimer);
       server.stop(closeActiveConnections);
     },
   };

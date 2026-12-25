@@ -19,6 +19,10 @@ rat-service start --port 7337 --public-url https://my-mac.tailnet.ts.net
 rat-service start --port 7337 --demo
 ```
 
+Live mode must run inside a Rex terminal block: each session's owner asks Rex to confirm the block it belongs to. Outside one, `POST /v1/sessions` returns `503` with the owner's error. Demo mode has no such requirement.
+
+`--config` must name a `service.json` or a file that does not exist yet. A damaged or unrelated file is an error and is left untouched.
+
 ### Tailscale Serve Setup
 
 Bind `rat-service` to loopback (`127.0.0.1:7337`) and expose valid HTTPS via Tailscale Serve:
@@ -41,6 +45,7 @@ Authorization: Bearer <token>
 - Verified using constant-time comparison (`crypto.timingSafeEqual`).
 - No cookies or browser session state are required (`URLSession`-friendly).
 - Token and `host_id` are persisted at `${XDG_DATA_HOME:-~/.local/share}/rat-chat/service.json` (`0600`).
+- `rat-service token --rotate` applies to a running service at once: the old token gets `401`, and streams opened with it are closed.
 - Pairing URI format: `canal://connect?url=<urlencoded-base-url>&token=<urlencoded-token>`.
 - Missing or invalid credentials return `401 Unauthorized` with `{ "error": "..." }`.
 
@@ -114,6 +119,8 @@ Creates a new Rex chat session from a **server-configured preset** (`preset_id`)
 }
 ```
 
+`cwd` must be an absolute path (or start with `~/`) to an existing directory. The response waits until the agent has a session, up to 30 seconds. If the agent does not start, the response is `503` with the owner's error and no session is left behind.
+
 **Response `201 Created`:**
 
 ```json
@@ -179,6 +186,12 @@ All per-session endpoints preserve the `ChatStateSnapshot` schema and optimistic
 | `POST /v1/sessions/:id/send` | `{ "text": "...", "attachments": [...], "revision": 3 }` *(optional `revision`)* | `202` `ChatStateSnapshot`, `400`, `409`, `503` |
 | `POST /v1/sessions/:id/permission` | `{ "turn_id": "...", "permission_id": 1, "option_id": "allow_once", "revision": 4 }` | `202` `ChatStateSnapshot`, `400`, `409` (stale revision / expired turn / invalid offer), `503` |
 | `POST /v1/sessions/:id/stop` | `{ "turn_id": "...", "revision": 4 }` | `202` `ChatStateSnapshot`, `400`, `409` (stale revision / expired turn), `503` |
+
+`text` is limited to 64 KiB of UTF-8; longer text is a `400` and nothing is sent.
+
+A turn has no overall time limit. It ends as unconfirmed only when the agent sends nothing for 30 minutes (`RAT_TURN_IDLE_SECS` on the owner overrides this) while no permission request is waiting. An error the agent returns for a prompt is recorded in that turn's `reply` as `[The agent reported an error: …]`, and the session stays usable.
+
+If the session's owner process exits, open streams receive a final state with the turn inactive and a `status` starting with "Owner disconnected". The stream stays open and recovers when the owner is resumed.
 
 Each item in `attachments` (at most 8) is one of:
 

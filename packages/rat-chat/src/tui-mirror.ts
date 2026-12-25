@@ -1,3 +1,4 @@
+import { canPushSnapshot, parseRequestUrl } from "./http";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -89,8 +90,9 @@ function runProcess(
         PATH: buildMirrorPath(),
       },
     });
-    let stdout = "";
-    let stderr = "";
+    // Decode once at the end: a pipe chunk can stop inside a multibyte character.
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
@@ -100,10 +102,10 @@ function runProcess(
     }, timeoutMs);
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+      stdout.push(chunk);
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+      stderr.push(chunk);
     });
     child.on("error", (err) => {
       if (settled) return;
@@ -116,12 +118,15 @@ function runProcess(
       settled = true;
       clearTimeout(timer);
       if (code !== 0) {
-        reject(new Error(`${path.basename(bin)} ${args[0] ?? ""} failed (${code}): ${stderr.trim()}`));
+        reject(new Error(`${path.basename(bin)} ${args[0] ?? ""} failed (${code}): ${Buffer.concat(stderr).toString("utf8").trim()}`));
         return;
       }
-      resolve(stdout);
+      resolve(Buffer.concat(stdout).toString("utf8"));
     });
     if (stdinData !== undefined && child.stdin) {
+      // A child that exits before reading its input raises EPIPE here. The
+      // close handler already reports that failure.
+      child.stdin.on("error", () => {});
       child.stdin.write(stdinData);
       child.stdin.end();
     }
@@ -273,6 +278,15 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
   }
 }
 
+/** Removes trailing blanks in linear time; `/[ \t\n]+$/` is quadratic on long inner runs. */
+export function trimTrailingBlanks(text: string): string {
+  let end = text.length;
+  while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t" || text[end - 1] === "\n")) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 export function stripAnsi(text: string): string {
   // Strip CSI, OSC, and 2-byte ESC sequences
   return text
@@ -287,10 +301,9 @@ export function parseTerminalCaptureToHistory(rawText: string): {
   history: ReplayTurn[];
   trailingUserPrompt: string | null;
 } {
-  const cleaned = stripAnsi(rawText)
-    .replaceAll("\r\n", "\n")
-    .replaceAll("\r", "\n")
-    .replace(/[ \t\n]+$/, "");
+  const cleaned = trimTrailingBlanks(
+    stripAnsi(rawText).replaceAll("\r\n", "\n").replaceAll("\r", "\n"),
+  );
   if (!cleaned.trim()) {
     return { history: [], trailingUserPrompt: null };
   }
@@ -347,7 +360,7 @@ export function sanitizeMirrorText(text: string): string {
       clean += ch;
     }
   }
-  return clean.replace(/[ \t\n]+$/, "");
+  return trimTrailingBlanks(clean);
 }
 
 function securityHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -537,8 +550,11 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
     hostname: "127.0.0.1",
     port: options.port ?? 0,
     idleTimeout: 255,
+    development: false,
+    error: () => jsonResponse(500, { error: "Internal error." }),
     async fetch(req) {
-      const url = new URL(req.url);
+      const url = parseRequestUrl(req);
+      if (!url) return jsonResponse(400, { error: "Malformed request URL or Host header." });
       const pathname = url.pathname;
 
       if (pathname === "/api/state" && req.method === "GET") {
@@ -582,7 +598,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
           start(controller) {
             let lastSig = "";
             const pushSnapshot = () => {
-              if (closed) return;
+              if (closed || !canPushSnapshot(controller)) return;
               const snap = snapshot();
               const sig = stateSignature(snap);
               if (sig !== lastSig) {

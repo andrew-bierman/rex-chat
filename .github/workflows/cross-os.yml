@@ -26,6 +26,17 @@ jobs:
       - name: Show selected toolchain
         run: rustup show active-toolchain
 
+      - name: Rust format and lints
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --manifest-path rust/rat-core/Cargo.toml --check
+          cargo clippy --manifest-path rust/rat-core/Cargo.toml --locked --features acp-wire --all-targets -- -D warnings
+
+      - name: Script tests
+        run: |
+          scripts/test-setup.sh
+          python3 scripts/test-rat-pane.py
+
       - name: Test rat-core
         run: |
           cargo test --manifest-path rust/rat-core/Cargo.toml --locked

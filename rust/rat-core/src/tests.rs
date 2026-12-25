@@ -1,5 +1,10 @@
 use super::*;
-use std::{fs, path::PathBuf, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const ID: &str = "acp-original";
 
@@ -48,7 +53,10 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("rat-{name}-{}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
@@ -88,14 +96,23 @@ fn two_view_cursors_one_owner_and_exact_reopen() {
     assert_eq!(html_history.len(), 2);
     assert_eq!(owner.replay(swift_cursor).unwrap(), &html_history[1..]);
 
-    assert!(matches!(Session::create(&path, origin(), fake.clone()), Err(Failure::Storage(_))));
-    assert!(matches!(Session::reopen(&path, origin(), fake.clone()), Err(Failure::Storage(_))));
+    assert!(matches!(
+        Session::create(&path, origin(), fake.clone()),
+        Err(Failure::Storage(_))
+    ));
+    assert!(matches!(
+        Session::reopen(&path, origin(), fake.clone()),
+        Err(Failure::Storage(_))
+    ));
     assert!(fake.calls.lock().unwrap().restores.is_empty());
     drop(owner);
 
     let mut wrong_origin = origin();
     wrong_origin.session = "other-session".into();
-    assert!(matches!(Session::reopen(&path, wrong_origin, fake.clone()), Err(Failure::BindingMismatch)));
+    assert!(matches!(
+        Session::reopen(&path, wrong_origin, fake.clone()),
+        Err(Failure::BindingMismatch)
+    ));
 
     let mut reopened = Session::reopen(&path, origin(), fake.clone()).unwrap();
     assert_eq!(reopened.binding(), (&origin(), ID));
@@ -113,10 +130,16 @@ fn two_view_cursors_one_owner_and_exact_reopen() {
 fn unavailable_resume_never_creates() {
     let fixture = Fixture::new("unavailable");
     let path = fixture.journal();
-    let fake = Fake { deny_resume: true, ..Fake::default() };
+    let fake = Fake {
+        deny_resume: true,
+        ..Fake::default()
+    };
     drop(Session::create(&path, origin(), fake.clone()).unwrap());
     let before = fs::read(&path).unwrap();
-    assert!(matches!(Session::reopen(&path, origin(), fake.clone()), Err(Failure::ResumeUnavailable)));
+    assert!(matches!(
+        Session::reopen(&path, origin(), fake.clone()),
+        Err(Failure::ResumeUnavailable)
+    ));
     assert_eq!(before, fs::read(&path).unwrap());
     let calls = fake.calls.lock().unwrap();
     assert_eq!(calls.created, 1);
@@ -127,12 +150,24 @@ fn unavailable_resume_never_creates() {
 fn failed_turn_is_visible_and_never_retried_implicitly() {
     let fixture = Fixture::new("pending");
     let path = fixture.journal();
-    let fake = Fake { fail_prompt: true, ..Fake::default() };
+    let fake = Fake {
+        fail_prompt: true,
+        ..Fake::default()
+    };
     let mut owner = Session::create(&path, origin(), fake.clone()).unwrap();
-    assert!(matches!(owner.submit("uncertain"), Err(Failure::AgentFailed)));
-    assert!(matches!(owner.submit("retry"), Err(Failure::UnresolvedTurn)));
+    assert!(matches!(
+        owner.submit("uncertain"),
+        Err(Failure::AgentFailed)
+    ));
+    assert!(matches!(
+        owner.submit("retry"),
+        Err(Failure::UnresolvedTurn)
+    ));
     drop(owner);
-    assert!(matches!(Session::reopen(&path, origin(), fake.clone()), Err(Failure::UnresolvedTurn)));
+    assert!(matches!(
+        Session::reopen(&path, origin(), fake.clone()),
+        Err(Failure::UnresolvedTurn)
+    ));
     let calls = fake.calls.lock().unwrap();
     assert_eq!(calls.created, 1);
     assert_eq!(calls.prompts, ["uncertain"]);
@@ -147,9 +182,13 @@ fn legacy_and_rich_replies_share_one_journal_without_collisions() {
     let mut owner = Session::create(&path, origin(), fake.clone()).unwrap();
     owner.submit("one").unwrap();
     let payload = r#"{"prompt":[{"type":"resource_link","uri":"file:///fixture.txt"}]}"#;
-    owner.submit_with("two", |agent, id| {
-        agent.prompt(id, "two").map(|reply| (reply, Some(payload.into())))
-    }).unwrap();
+    owner
+        .submit_with("two", |agent, id| {
+            agent
+                .prompt(id, "two")
+                .map(|reply| (reply, Some(payload.into())))
+        })
+        .unwrap();
     owner.submit("three").unwrap();
     drop(owner);
     let owner = Session::reopen(&path, origin(), fake).unwrap();

@@ -2,7 +2,14 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import { createAssetResolver } from "./assets";
 import { toOwnerAttachments } from "./attachments";
-import { PRE_SEND_ERRORS } from "./session-controller";
+import { canPushSnapshot, parseRequestUrl } from "./http";
+import {
+  DISCONNECTED_STATUS,
+  PRE_SEND_ERRORS,
+  endDisconnectedTurn,
+  promptTextError,
+  undeliveredReason,
+} from "./session-controller";
 import {
   OwnerClient,
   OwnerError,
@@ -186,6 +193,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   let revision = 0;
   let submission: ChatStateSnapshot["submission"] = null;
   let replayNeeded = true;
+  let disconnected = false;
   const controlsSent = new Set<string>();
   const listeners = new Set<() => void>();
 
@@ -217,6 +225,15 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
     if (syncInFlight) return syncInFlight;
     syncInFlight = (async () => {
       try {
+        if (disconnected) {
+          discovery = await owner.discover();
+          // A new owner process reopened the journal, which it only does when
+          // no prompt is left unresolved. The old uncertainty is settled.
+          disconnected = false;
+          blocked = false;
+          replayNeeded = true;
+          status = "Ready";
+        }
         const previous = turn;
         const eventsRes = await owner.events(undefined, 0);
         const nextTurn = eventsRes.turn;
@@ -227,6 +244,11 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           replayNeeded = true;
           if (nextTurn?.stop_reason === "cancelled") {
             status = "Stopped";
+          } else if (status === "Stopped" && nextTurn && pending === null) {
+            // Another client moved the session on since that stop.
+            status = nextTurn.active ? "Working…" : "Turn complete";
+          } else if (status === "Working…" && !nextTurn?.active) {
+            status = "Turn complete";
           }
         }
         if (replayNeeded && pending === null && !(turn && turn.active)) {
@@ -245,6 +267,13 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           }
           replayNeeded = false;
         }
+      } catch (err) {
+        if (err instanceof OwnerError && err.gone && !disconnected) {
+          disconnected = true;
+          turn = endDisconnectedTurn(turn);
+          status = DISCONNECTED_STATUS;
+        }
+        throw err;
       } finally {
         syncInFlight = null;
       }
@@ -304,8 +333,11 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
     hostname: "127.0.0.1",
     port: options.port ?? 0,
     idleTimeout: 255,
+    development: false,
+    error: () => jsonResponse(500, { error: "Internal error." }),
     async fetch(req) {
-      const url = new URL(req.url);
+      const url = parseRequestUrl(req);
+      if (!url) return jsonResponse(400, { error: "Malformed request URL or Host header." });
       const pathname = url.pathname;
 
       if (pathname === "/api/state" && req.method === "GET") {
@@ -356,7 +388,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
             let lastSig = "";
 
             const pushSnapshot = () => {
-              if (closed) return;
+              if (closed || !canPushSnapshot(controller)) return;
               const snap = snapshot();
               const sig = stateSignature(snap);
               if (sig !== lastSig) {
@@ -378,10 +410,11 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
               while (!closed) {
                 try {
                   await syncFromOwner();
-                  pushSnapshot();
                 } catch {
-                  // Transient poll failure; keep stream alive
+                  // Keep the stream alive. A lost owner changes the state too,
+                  // so the client still needs the snapshot below.
                 }
+                pushSnapshot();
                 if (closed) break;
                 const delay = turn?.active || pending !== null ? activePollMs : idlePollMs;
                 await new Promise<void>((resolve) => {
@@ -438,8 +471,9 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
 
         const text = payload.text;
         const attachments = payload.attachments;
-        if (typeof text !== "string" || text.includes("\0")) {
-          return jsonResponse(400, { error: "Invalid message text." });
+        const textError = promptTextError(text);
+        if (typeof text !== "string" || textError !== null) {
+          return jsonResponse(400, { error: textError });
         }
         if (attachments !== undefined && !Array.isArray(attachments)) {
           return jsonResponse(400, { error: "Attachments must be an array." });
@@ -501,13 +535,14 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
               await syncFromOwner().catch(() => {});
               notifyListeners();
             },
-            async () => {
+            async (err: unknown) => {
+              const undelivered = undeliveredReason(err);
               pending = null;
               pendingFiles = 0;
               replayNeeded = true;
-              submission = "uncertain";
-              blocked = true;
-              status = "Send unconfirmed. Check replay before reopening to send.";
+              submission = undelivered !== null ? "rejected" : "uncertain";
+              blocked = undelivered === null;
+              status = undelivered ?? "Send unconfirmed. Check replay before reopening to send.";
               revision += 1;
               await syncFromOwner().catch(() => {});
               notifyListeners();
@@ -573,11 +608,17 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           if (envelope.result?.queued) {
             status = "Permission response queued";
           } else {
+            controlsSent.delete(controlKey);
             status = "Action unconfirmed. Wait for the owner update.";
           }
         } catch {
+          // Retrying is safe: the owner drops a permission once it is answered
+          // and refuses a second stop.
+          controlsSent.delete(controlKey);
           status = "Action unconfirmed. Wait for the owner update.";
         }
+        // Report the turn as the owner now sees it, without the answered offer.
+        await syncFromOwner().catch(() => {});
         revision += 1;
         notifyListeners();
         return jsonResponse(202, snapshot());
@@ -624,11 +665,17 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           if (envelope.result?.queued) {
             status = "Stop requested";
           } else {
+            controlsSent.delete(controlKey);
             status = "Action unconfirmed. Wait for the owner update.";
           }
         } catch {
+          // Retrying is safe: the owner drops a permission once it is answered
+          // and refuses a second stop.
+          controlsSent.delete(controlKey);
           status = "Action unconfirmed. Wait for the owner update.";
         }
+        // Report the turn as the owner now sees it, without the answered offer.
+        await syncFromOwner().catch(() => {});
         revision += 1;
         notifyListeners();
         return jsonResponse(202, snapshot());

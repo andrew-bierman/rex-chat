@@ -32,7 +32,7 @@ export function fileUri(absolutePath: string): string {
   return `file://${segments.join("/")}`;
 }
 
-function expandHome(input: string): string {
+export function expandHome(input: string): string {
   if (input === "~") return os.homedir();
   if (input.startsWith("~/")) return path.join(os.homedir(), input.slice(2));
   return input;
@@ -123,6 +123,10 @@ export function toOwnerAttachments(items: unknown[]): AttachmentConversion {
     const converted = convertOne(item);
     if (typeof converted === "string") {
       return { ok: false, error: converted };
+    }
+    // Lone surrogates have no UTF-8 form, so the owner could not decode them.
+    if (Object.values(converted).some((value) => typeof value === "string" && !value.isWellFormed())) {
+      return { ok: false, error: "Attachment contains invalid Unicode text." };
     }
     attachments.push(converted);
   }

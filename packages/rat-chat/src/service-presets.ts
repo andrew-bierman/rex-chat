@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { expandHome } from "./attachments";
 import type { PresetConfig, PresetInfo } from "./service-types";
 
 interface BuiltinPresetDef {
@@ -88,13 +89,16 @@ export function loadCustomPresets(customFile: string): PresetConfig[] {
     if (!Array.isArray(rec.command) || rec.command.length === 0 || !rec.command.every((c) => typeof c === "string" && c.length > 0)) {
       throw new Error(`Preset "${rec.id}" must have a non-empty string[] "command" in ${resolved}.`);
     }
+    const [bin, ...args] = rec.command as string[];
     const preset: PresetConfig = {
       id: rec.id,
       label: rec.label,
-      command: [...(rec.command as string[])],
+      // The owner only runs absolute paths. A binary that is not installed yet
+      // is left as written, so one missing agent does not stop the service.
+      command: [findHostBinary(bin) ?? bin, ...args],
     };
     if (typeof rec.default_cwd === "string" && rec.default_cwd.length > 0) {
-      preset.default_cwd = rec.default_cwd;
+      preset.default_cwd = expandHome(rec.default_cwd);
     }
     presets.push(preset);
   }

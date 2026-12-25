@@ -39,6 +39,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   emptyStateCopy,
   extractLiveTurnView,
+  isSendSettled,
   mapToolStatusToPartState,
   mergeChatState,
 } from "./chat-state";
@@ -95,8 +96,21 @@ export function ChatApp() {
 
   const stateRef = useRef<ChatState | null>(null);
   const completedRef = useRef<CompletedTurn[]>([]);
-  const awaitingSendRef = useRef(false);
-  awaitingSendRef.current = awaitingSend;
+  // The revision at which the server accepted the send we are waiting on.
+  const sendRevisionRef = useRef<number | null>(null);
+  const uncertainRef = useRef(false);
+  uncertainRef.current = uncertain;
+
+  const settleSend = useCallback(() => {
+    const latest = stateRef.current;
+    if (sendRevisionRef.current === null || !isSendSettled(latest, sendRevisionRef.current)) return;
+    sendRevisionRef.current = null;
+    setAwaitingSend(false);
+    if (latest?.submission === "complete" || latest?.submission === "stopped") {
+      setText("");
+      setAttachments([]);
+    }
+  }, []);
 
   const applyIncomingState = useCallback((incoming: ChatState) => {
     const merged = mergeChatState(
@@ -111,18 +125,8 @@ export function ChatApp() {
     setState(merged.state);
     setCompletedTurns(merged.completedTurns);
 
-    if (
-      awaitingSendRef.current &&
-      merged.state.submission &&
-      merged.state.pending === null
-    ) {
-      setAwaitingSend(false);
-      if (["complete", "stopped"].includes(merged.state.submission)) {
-        setText("");
-        setAttachments([]);
-      }
-    }
-  }, []);
+    settleSend();
+  }, [settleSend]);
 
   useEffect(() => {
     let active = true;
@@ -143,7 +147,8 @@ export function ChatApp() {
     const unsubscribe = client.subscribe(
       (next) => {
         if (active) {
-          setLocalNotice("");
+          // An unconfirmed action keeps its explanation while it blocks input.
+          if (!uncertainRef.current) setLocalNotice("");
           applyIncomingState(next);
         }
       },
@@ -175,8 +180,12 @@ export function ChatApp() {
       setLocalNotice("");
       try {
         const next = await action(current);
-        if (options?.isSend) setAwaitingSend(true);
+        if (options?.isSend) {
+          sendRevisionRef.current = next.revision;
+          setAwaitingSend(true);
+        }
         applyIncomingState(next);
+        settleSend();
       } catch (error) {
         const isDefinitive =
           error instanceof RatApiError ? error.definitive : false;
@@ -193,7 +202,7 @@ export function ChatApp() {
         setWriting(false);
       }
     },
-    [writing, uncertain, applyIncomingState],
+    [writing, uncertain, applyIncomingState, settleSend],
   );
 
   const handleSend = useCallback(() => {

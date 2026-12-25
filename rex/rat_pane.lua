@@ -185,6 +185,10 @@ return function(options)
     assert(type(options.theme) == "string" and options.theme ~= "",
       "Set options.theme to a non-empty theme name")
   end
+  assert(options.agent == nil or type(options.agent) == "table",
+    "options.agent must be a command list, for example { \"/path/to/agent\", \"acp\" }")
+  assert(options.owner == nil or (type(options.owner) == "string" and options.owner ~= ""),
+    "options.owner must be a non-empty string")
   assert(options.agents == nil or type(options.agents) == "table",
     "options.agents must be a list of custom agent specs")
 

@@ -136,6 +136,38 @@ def handle_prompt(req_id, params: dict) -> None:
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
         return
 
+    if "RPC_ERROR" in text:
+        update("agent_message_chunk", content={"type": "text", "text": "PARTIAL_REPLY"})
+        send({"id": req_id, "error": {"code": -32000, "message": "model overloaded, try again"}})
+        return
+
+    if "EXIT_AFTER_REPLY" in text:
+        update("agent_message_chunk", content={"type": "text", "text": "LAST_WORDS"})
+        send({"id": req_id, "result": {"stopReason": "end_turn"}})
+        time.sleep(0.3)
+        os._exit(0)
+
+    if "HANG" in text:
+        update("agent_message_chunk", content={"type": "text", "text": "HANGING"})
+        cancel_event.wait(60)
+        send({"id": req_id, "result": {"stopReason": "cancelled"}})
+        return
+
+    words = text.split()
+    if words and words[0] == "BIG":
+        update("agent_message_chunk", content={"type": "text", "text": "x" * int(words[1])})
+        send({"id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if words and words[0] == "PACE":  # PACE <count> <milliseconds>
+        for i in range(int(words[1])):
+            update("agent_message_chunk", content={"type": "text", "text": f"C{i} "})
+            if cancel_event.wait(int(words[2]) / 1000):
+                send({"id": req_id, "result": {"stopReason": "cancelled"}})
+                return
+        send({"id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
     if "SLOW_STREAM" in text:
         for i in range(1, 30):
             if cancel_event.is_set():
@@ -156,6 +188,8 @@ def main() -> None:
     global active, audit_path
     parser = argparse.ArgumentParser()
     parser.add_argument("--audit", default=None)
+    parser.add_argument("--start-delay", type=float, default=0)
+    parser.add_argument("--fail-new", action="store_true")
     args, _ = parser.parse_known_args()
     if args.audit:
         audit_path = args.audit
@@ -186,6 +220,10 @@ def main() -> None:
         elif method == "session/new":
             active = True
             record_audit("session/new")
+            time.sleep(args.start_delay)
+            if args.fail_new:
+                send({"id": req_id, "error": {"code": -32000, "message": "not logged in"}})
+                continue
             send({"id": req_id, "result": {"sessionId": session_id}})
         elif method == "session/resume":
             active = True

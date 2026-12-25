@@ -57,6 +57,22 @@ export type ParsedServiceArgs =
       demo: boolean;
     };
 
+function optionValue(argv: string[], index: number, message: string): string {
+  const value = argv[index];
+  // "--config --demo" is a missing path, not a file named "--demo".
+  if (value === undefined || value.trim() === "" || value.startsWith("--")) throw new Error(message);
+  return value;
+}
+
+function publicUrlValue(argv: string[], index: number, option: string): string {
+  const value = optionValue(argv, index, `${option} requires a URL.`);
+  const protocol = URL.canParse(value) ? new URL(value).protocol : "";
+  if (protocol !== "http:" && protocol !== "https:") {
+    throw new Error(`${option} must be an http(s) URL: ${value}`);
+  }
+  return value;
+}
+
 export function parseServiceCliArgs(argv: string[]): ParsedServiceArgs {
   if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
     return { command: "help" };
@@ -75,11 +91,9 @@ export function parseServiceCliArgs(argv: string[]): ParsedServiceArgs {
       if (arg === "--rotate") {
         rotate = true;
       } else if (arg === "--config") {
-        if (i + 1 >= argv.length) throw new Error("--config requires a path.");
-        configPath = argv[++i];
+        configPath = optionValue(argv, ++i, "--config requires a path.");
       } else if (arg === "--url" || arg === "--public-url") {
-        if (i + 1 >= argv.length) throw new Error(`${arg} requires a URL.`);
-        publicUrl = argv[++i];
+        publicUrl = publicUrlValue(argv, ++i, arg);
       } else {
         throw new Error(`Unknown option for token: ${arg}`);
       }
@@ -103,30 +117,23 @@ export function parseServiceCliArgs(argv: string[]): ParsedServiceArgs {
   for (let i = 1; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--host") {
-      if (i + 1 >= argv.length) throw new Error("--host requires an address.");
-      host = argv[++i];
+      host = optionValue(argv, ++i, "--host requires an address.");
     } else if (arg === "--port") {
-      if (i + 1 >= argv.length) throw new Error("--port requires a port number.");
-      const parsed = Number(argv[++i]);
+      const parsed = Number(optionValue(argv, ++i, "--port requires a port number."));
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
         throw new Error(`Invalid port: ${argv[i]}`);
       }
       port = parsed;
     } else if (arg === "--sessions-dir") {
-      if (i + 1 >= argv.length) throw new Error("--sessions-dir requires a directory.");
-      sessionsDir = argv[++i];
+      sessionsDir = optionValue(argv, ++i, "--sessions-dir requires a directory.");
     } else if (arg === "--owner") {
-      if (i + 1 >= argv.length) throw new Error("--owner requires a binary path.");
-      ownerBin = argv[++i];
+      ownerBin = optionValue(argv, ++i, "--owner requires a binary path.");
     } else if (arg === "--presets") {
-      if (i + 1 >= argv.length) throw new Error("--presets requires a JSON file path.");
-      presetsFile = argv[++i];
+      presetsFile = optionValue(argv, ++i, "--presets requires a JSON file path.");
     } else if (arg === "--config") {
-      if (i + 1 >= argv.length) throw new Error("--config requires a file path.");
-      configPath = argv[++i];
+      configPath = optionValue(argv, ++i, "--config requires a file path.");
     } else if (arg === "--public-url" || arg === "--url") {
-      if (i + 1 >= argv.length) throw new Error(`${arg} requires a URL.`);
-      publicUrl = argv[++i];
+      publicUrl = publicUrlValue(argv, ++i, arg);
     } else if (arg === "--demo") {
       demo = true;
     } else {

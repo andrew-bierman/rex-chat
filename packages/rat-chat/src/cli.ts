@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { GENERATED_PIXEL_APP_CJS } from "./assets.generated";
-import { OwnerClient } from "./owner";
+import { OwnerClient, OwnerError } from "./owner";
 import { startBridgeServer } from "./server";
 import { RexTerminalMirrorTransport, startMirrorBridgeServer } from "./tui-mirror";
 import { VERSION } from "./version";
@@ -455,7 +455,9 @@ async function ensureOwnerReady(
   try {
     await owner.discover();
     return;
-  } catch {
+  } catch (err) {
+    // An owner that is only slow still holds its lock; starting another fails.
+    if (err instanceof OwnerError && err.code === "timeout") throw err;
     const canResume =
       fs.existsSync(path.join(owner.stateDir, "launch.json")) &&
       fs.existsSync(path.join(owner.stateDir, "journal"));
@@ -484,6 +486,7 @@ async function ensureOwnerOpenOrResume(
       await owner.discover();
       return;
     } catch (err) {
+      if (err instanceof OwnerError && err.code === "timeout") throw err;
       const launchPath = path.join(owner.stateDir, "launch.json");
       if (!fs.existsSync(launchPath)) {
         throw err;
@@ -561,7 +564,15 @@ export function resolvePixelBinPath(pixelPkgDir: string): string | null {
   return fs.existsSync(binPath) ? binPath : null;
 }
 
+let guiChild: ChildProcess | null = null;
+
+/** Ends the GUI with us; a signal sent only to this process does not reach it. */
+function stopGui(): void {
+  if (guiChild && guiChild.exitCode === null && guiChild.signalCode === null) guiChild.kill("SIGTERM");
+}
+
 function waitForChildExit(child: ChildProcess): Promise<number> {
+  guiChild = child;
   return new Promise<number>((resolve, reject) => {
     child.on("error", (err) => reject(err));
     child.on("close", (code, signal) => {
@@ -587,7 +598,9 @@ async function runPixelHost(bridgeUrl: string, transparent: boolean, theme?: str
   const jsRuntime = findJsRuntime();
 
   if (pixelBin && jsRuntime) {
-    const args = [pixelBin, entry, "--", "--url", bridgeUrl];
+    // The URL carries the bridge token, and arguments are visible to every
+    // local user. The app reads RAT_BRIDGE_URL from its environment instead.
+    const args = [pixelBin, entry, "--"];
     if (transparent) args.push("--transparent");
     if (theme) args.push("--theme", theme);
 
@@ -620,7 +633,7 @@ async function runPixelHost(bridgeUrl: string, transparent: boolean, theme?: str
   const stderrFd = fs.openSync(logPath, "a");
 
   try {
-    const args = [bootstrap, entry, "--url", bridgeUrl];
+    const args = [bootstrap, entry];
     if (transparent) args.push("--transparent");
     if (theme) args.push("--theme", theme);
 
@@ -657,6 +670,7 @@ async function main(): Promise<number> {
     });
     const bridge = await startMirrorBridgeServer({ transport, port: parsed.port });
     const shutdown = () => {
+      stopGui();
       bridge.stop(true);
     };
     process.on("SIGINT", () => {
@@ -703,6 +717,7 @@ async function main(): Promise<number> {
   const bridge = await startBridgeServer({ owner, port: parsed.port });
 
   const shutdown = () => {
+    stopGui();
     bridge.stop(true);
   };
 

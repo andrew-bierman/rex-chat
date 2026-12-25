@@ -23,7 +23,40 @@ export const PRE_SEND_ERRORS = new Set([
   "Rat owner is busy",
   "Request exceeds 2 MiB",
   "Too many Rat clients",
+  "Request timed out",
+  "The agent stopped and its session could not be restored",
 ]);
+
+/** Largest prompt text the owner accepts, in UTF-8 bytes. */
+export const MAX_PROMPT_BYTES = 64 * 1024;
+
+export const DISCONNECTED_STATUS = "Owner disconnected. Reopen the chat to resume.";
+
+/** Why the owner would refuse this text, or null. Checked before anything is marked pending. */
+export function promptTextError(text: unknown): string | null {
+  // A lone surrogate has no UTF-8 form; the owner cannot decode the request.
+  if (typeof text !== "string" || text.includes("\0") || !text.isWellFormed()) {
+    return "Invalid message text.";
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_PROMPT_BYTES) {
+    return "Message is too long. Send at most 64 KiB of text, or attach a file.";
+  }
+  return null;
+}
+
+/** The status for a submit that certainly never reached the owner, or null when it might have. */
+export function undeliveredReason(err: unknown): string | null {
+  if (!(err instanceof OwnerError)) return null;
+  if (err.code === "limit") return "Message and attachments are too large to send.";
+  if (err.gone) return DISCONNECTED_STATUS;
+  return null;
+}
+
+/** An exited owner cannot finish its turn, so the turn must not keep showing as running. */
+export function endDisconnectedTurn(turn: TurnSnapshot | null): TurnSnapshot | null {
+  if (!turn?.active) return turn;
+  return { ...turn, active: false, stopping: false, permissions: [], error: "Owner disconnected" };
+}
 
 export function buildOffers(turn: TurnSnapshot | null): OfferItem[] {
   if (!turn || !turn.active || turn.stopping) return [];
@@ -56,7 +89,8 @@ export function stateSignature(snap: ChatStateSnapshot): string {
 export function truncatePreview(text: string, maxLen = 120): string {
   const compact = text.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLen) return compact;
-  return compact.slice(0, maxLen - 1) + "…";
+  // Cutting between the halves of a surrogate pair leaves invalid Unicode.
+  return compact.slice(0, maxLen - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
 }
 
 export function extractPreview(history: ReplayTurn[], turn: TurnSnapshot | null, pending: string | null): string {
@@ -139,6 +173,7 @@ export class OwnerSessionController implements SessionController {
   private readonly notifiedPermissions = new Set<string>();
   private lastSummaryKey = "";
   private syncInFlight: Promise<void> | null = null;
+  private disconnected = false;
 
   constructor(options: OwnerSessionControllerOptions) {
     this.id = options.id;
@@ -191,8 +226,8 @@ export class OwnerSessionController implements SessionController {
     }
   }
 
-  public async init(): Promise<void> {
-    this.discovery = await this.owner.discover();
+  public async init(options: { timeoutMs?: number } = {}): Promise<void> {
+    this.discovery = await this.owner.discover(options);
     this.activeFlag = true;
     await this.sync().catch(() => {});
     this.emitHostChanges();
@@ -240,8 +275,16 @@ export class OwnerSessionController implements SessionController {
     if (this.syncInFlight) return this.syncInFlight;
     this.syncInFlight = (async () => {
       try {
-        if (!this.discovery.acp_session_id) {
+        if (!this.discovery.acp_session_id || this.disconnected) {
           this.discovery = await this.owner.discover();
+        }
+        if (this.disconnected) {
+          // A new owner process reopened the journal, which it only does when
+          // no prompt is left unresolved. The old uncertainty is settled.
+          this.disconnected = false;
+          this.blocked = false;
+          this.replayNeeded = true;
+          this.status = "Ready";
         }
         const previous = this.turn;
         const eventsRes = await this.owner.events(undefined, 0);
@@ -255,6 +298,11 @@ export class OwnerSessionController implements SessionController {
           this.replayNeeded = true;
           if (nextTurn?.stop_reason === "cancelled") {
             this.status = "Stopped";
+          } else if (this.status === "Stopped" && nextTurn && this.pending === null) {
+            // Another client moved the session on since that stop.
+            this.status = nextTurn.active ? "Working…" : "Turn complete";
+          } else if (this.status === "Working…" && !nextTurn?.active) {
+            this.status = "Turn complete";
           }
         }
         if (beforeKey !== afterKey) {
@@ -282,6 +330,11 @@ export class OwnerSessionController implements SessionController {
       } catch (err) {
         if (err instanceof OwnerError && err.code === "transport") {
           this.activeFlag = false;
+          if (err.gone && !this.disconnected) {
+            this.disconnected = true;
+            this.turn = endDisconnectedTurn(this.turn);
+            this.status = DISCONNECTED_STATUS;
+          }
           this.emitHostChanges();
         }
         throw err;
@@ -302,8 +355,9 @@ export class OwnerSessionController implements SessionController {
 
     const text = payload.text;
     const attachments = payload.attachments;
-    if (typeof text !== "string" || text.includes("\0")) {
-      return { status: 400, body: { error: "Invalid message text." } };
+    const textError = promptTextError(text);
+    if (typeof text !== "string" || textError !== null) {
+      return { status: 400, body: { error: textError } };
     }
     if (attachments !== undefined && !Array.isArray(attachments)) {
       return { status: 400, body: { error: "Attachments must be an array." } };
@@ -364,13 +418,14 @@ export class OwnerSessionController implements SessionController {
           await this.sync().catch(() => {});
           this.notifyListeners();
         },
-        async () => {
+        async (err: unknown) => {
+          const undelivered = undeliveredReason(err);
           this.pending = null;
           this.pendingFiles = 0;
           this.replayNeeded = true;
-          this.submission = "uncertain";
-          this.blocked = true;
-          this.status = "Send unconfirmed. Check replay before reopening to send.";
+          this.submission = undelivered !== null ? "rejected" : "uncertain";
+          this.blocked = undelivered === null;
+          this.status = undelivered ?? "Send unconfirmed. Check replay before reopening to send.";
           this.revision += 1;
           this.touch();
           await this.sync().catch(() => {});
@@ -427,11 +482,17 @@ export class OwnerSessionController implements SessionController {
       if (envelope.result?.queued) {
         this.status = "Permission response queued";
       } else {
+        this.controlsSent.delete(controlKey);
         this.status = "Action unconfirmed. Wait for the owner update.";
       }
     } catch {
+      // Retrying is safe: the owner drops a permission once it is answered and
+      // refuses a second stop.
+      this.controlsSent.delete(controlKey);
       this.status = "Action unconfirmed. Wait for the owner update.";
     }
+    // Report the turn as the owner now sees it, without the answered offer.
+    await this.sync().catch(() => {});
     this.revision += 1;
     this.touch();
     this.notifyListeners();
@@ -469,11 +530,17 @@ export class OwnerSessionController implements SessionController {
       if (envelope.result?.queued) {
         this.status = "Stop requested";
       } else {
+        this.controlsSent.delete(controlKey);
         this.status = "Action unconfirmed. Wait for the owner update.";
       }
     } catch {
+      // Retrying is safe: the owner drops a permission once it is answered and
+      // refuses a second stop.
+      this.controlsSent.delete(controlKey);
       this.status = "Action unconfirmed. Wait for the owner update.";
     }
+    // Report the turn as the owner now sees it, without the answered offer.
+    await this.sync().catch(() => {});
     this.revision += 1;
     this.touch();
     this.notifyListeners();

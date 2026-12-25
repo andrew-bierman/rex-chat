@@ -15,6 +15,8 @@ export interface MockOwnerController {
   calls: RecordedCall[];
   setTurn(turn: TurnSnapshot | null): void;
   addHistory(turn: ReplayTurn): void;
+  /** Makes permission and stop calls fail with this error until cleared. */
+  setControlError(error: string | null): void;
   resolveSubmit(result: { result?: { cursor: number }; error?: string }): void;
   close(): Promise<void>;
 }
@@ -74,6 +76,7 @@ export async function startMockOwner(
   const calls: RecordedCall[] = [];
   const history: ReplayTurn[] = [];
   let currentTurn: TurnSnapshot | null = null;
+  let controlError: string | null = null;
   let pendingSubmitResolve: ((res: { result?: { cursor: number }; error?: string }) => void) | null =
     null;
 
@@ -141,7 +144,7 @@ export async function startMockOwner(
       }
 
       if (req.op === "select_permission" || req.op === "stop") {
-        socket.end(JSON.stringify({ result: { queued: true } }));
+        socket.end(JSON.stringify(controlError ? { error: controlError } : { result: { queued: true } }));
         return;
       }
 
@@ -163,6 +166,9 @@ export async function startMockOwner(
     },
     addHistory(turn) {
       history.push(turn);
+    },
+    setControlError(error) {
+      controlError = error;
     },
     resolveSubmit(res) {
       if (pendingSubmitResolve) {
