@@ -177,8 +177,9 @@ public struct OwnerClient: Sendable {
             let limit = attachments.isEmpty ? 64 * 1024 : 2 * 1024 * 1024
             guard data.count <= limit else { throw OwnerError.invalidPrompt }
             let socket = try verifiedOwner(identity).socket
-            // Rust gives the prompt 120 seconds and acknowledges after the journal write.
-            let receipt: Receipt = try socket.exchange(data, replySeconds: 125)
+            // The owner replies only after the turn ends and is journaled, however long
+            // that takes. Zero disables the read timeout; the owner exiting still ends the read.
+            let receipt: Receipt = try socket.exchange(data, replySeconds: 0)
             guard receipt.cursor > 0 else { throw OwnerError.invalidReply }
             return receipt.cursor
         }

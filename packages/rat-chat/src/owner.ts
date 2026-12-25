@@ -5,7 +5,8 @@ export const STANDARD_REQUEST_LIMIT = 64 * 1024;
 export const RICH_REQUEST_LIMIT = 2 * 1024 * 1024;
 export const RESPONSE_LIMIT = 8 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 5_000;
-export const SUBMIT_TIMEOUT_MS = 130_000;
+/** A submit is silent until its turn ends, however long that takes. Zero means no limit. */
+export const SUBMIT_TIMEOUT_MS = 0;
 
 export interface RexLocation {
   endpoint?: string;
@@ -91,7 +92,10 @@ export interface OwnerEnvelope<T = Record<string, unknown>> {
 export class OwnerError extends Error {
   constructor(
     message: string,
+    /** "limit" is always raised before anything is sent to the owner. */
     public readonly code?: "timeout" | "transport" | "limit" | "protocol" | "owner",
+    /** Nothing is listening on the socket: the owner has exited. */
+    public readonly gone = false,
   ) {
     super(message);
     this.name = "OwnerError";
@@ -160,7 +164,7 @@ export class OwnerClient {
         totalBytes += chunk.length;
         if (totalBytes > RESPONSE_LIMIT) {
           finishError(
-            new OwnerError(`Owner response exceeds ${RESPONSE_LIMIT} byte limit.`, "limit"),
+            new OwnerError(`Owner response exceeds ${RESPONSE_LIMIT} byte limit.`, "protocol"),
           );
           return;
         }
@@ -171,8 +175,9 @@ export class OwnerClient {
         finishError(new OwnerError(`Owner request '${op}' timed out after ${timeout}ms.`, "timeout"));
       });
 
-      socket.on("error", (err) => {
-        finishError(new OwnerError(`Owner socket error: ${err.message}`, "transport"));
+      socket.on("error", (err: NodeJS.ErrnoException) => {
+        const gone = err.code === "ENOENT" || err.code === "ECONNREFUSED";
+        finishError(new OwnerError(`Owner socket error: ${err.message}`, "transport", gone));
       });
 
       socket.on("end", () => {
@@ -209,8 +214,21 @@ export class OwnerClient {
     return envelope.result;
   }
 
-  public discover(): Promise<DiscoverResult> {
-    return this.unwrap<DiscoverResult>("discover");
+  /**
+   * Discovery is read-only, so a reply lost to a busy host is retried. An owner
+   * that has exited, or that does not answer in time, is reported at once.
+   */
+  public async discover(options: { timeoutMs?: number } = {}): Promise<DiscoverResult> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.unwrap<DiscoverResult>("discover", {}, options);
+      } catch (err) {
+        const retryable =
+          err instanceof OwnerError && !err.gone && (err.code === "owner" || err.code === "transport");
+        if (!retryable || attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
   }
 
   public replay(cursor = 0): Promise<ReplayResult> {
@@ -235,7 +253,9 @@ export class OwnerClient {
       fields.attachments = attachments;
     }
     return this.call<SubmitResult>("submit", fields, {
-      rich: hasAttachments,
+      // The owner limits the decoded text itself. JSON escaping can push valid
+      // text past the standard limit, so that limit must not apply here.
+      rich: true,
       timeoutMs: this.submitTimeoutMs,
     });
   }

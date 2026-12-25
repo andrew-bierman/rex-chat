@@ -13,7 +13,8 @@ export class RatApiError extends Error {
     super(message);
     this.name = "RatApiError";
     this.status = status;
-    this.definitive = status > 0 && status < 500;
+    // The bridge answers 502 and 503 only when it did not act on the request.
+    this.definitive = (status > 0 && status < 500) || status === 502 || status === 503;
   }
 }
 

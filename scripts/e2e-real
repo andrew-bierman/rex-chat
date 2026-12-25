@@ -17,3 +17,4 @@ if [[ "${RAT_E2E_SKIP_BUILD:-0}" != "1" ]]; then
 fi
 
 node packages/rat-chat/test/e2e-real.mjs
+node packages/rat-chat/test/e2e-service.mjs

@@ -24,7 +24,7 @@ use std::{
 use agent_client_protocol::AcpAgentConfig;
 use rat_core::{
     wire::{Attachment, Interaction, StdioAcp, MAX_RICH_REQUEST},
-    RexOrigin, Session,
+    Failure, RexOrigin, Session,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,6 +32,11 @@ use serde_json::{json, Value};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_REQUEST: usize = MAX_RICH_REQUEST;
 const REPLAY_PAGE_BYTES: usize = 12 * 1024 * 1024;
+/// Clients that ask for plain text cap a reply at 8 MiB. One turn is at most
+/// about 1 MiB of text, so a page stays under that cap even after JSON escaping.
+const PLAIN_REPLAY_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const AGENT_LOST: &str = "The agent stopped and its session could not be restored";
 const USAGE: &str =
     "rat-rex-owner DIRECTORY create ABSOLUTE_AGENT [ARGS...] | attach ACP_SESSION_ID ABSOLUTE_AGENT [ARGS...] | resume | discover | focus | request";
 
@@ -164,6 +169,11 @@ impl Owner {
                 } else {
                     turns.len()
                 };
+                let page_bytes = if rich {
+                    REPLAY_PAGE_BYTES
+                } else {
+                    PLAIN_REPLAY_PAGE_BYTES
+                };
                 let mut entries = Vec::new();
                 let mut bytes = 0;
                 for turn in turns.iter().take(limit) {
@@ -172,17 +182,17 @@ impl Owner {
                         if let Some(content) = &turn.rich {
                             entry["content"] = serde_json::from_str(content)?;
                         }
-                        bytes += entry.to_string().len() + 1;
-                        if bytes > REPLAY_PAGE_BYTES && !entries.is_empty() {
-                            break;
-                        }
+                    }
+                    bytes += entry.to_string().len() + 1;
+                    if bytes > page_bytes && !entries.is_empty() {
+                        break;
                     }
                     entries.push(entry);
                 }
                 let next_cursor = cursor + entries.len();
                 let more = entries.len() < turns.len();
                 let mut result = json!({"cursor":next_cursor, "turns":entries});
-                if rich {
+                if rich || more {
                     result["more"] = json!(more);
                 }
                 Ok(result)
@@ -193,6 +203,15 @@ impl Owner {
                     .try_lock()
                     .map_err(|_| "Rat owner is busy")?;
                 let mut session = self.session.lock().unwrap();
+                // The agent can exit between turns. Bring it back before the
+                // prompt is journaled: a prompt recorded but never sent would
+                // leave the session unresolved and impossible to resume.
+                if !session.agent().is_alive() {
+                    session.restore_agent().map_err(|error| match error {
+                        Failure::UnresolvedTurn => error.to_string(),
+                        _ => AGENT_LOST.to_owned(),
+                    })?;
+                }
                 let blocks = session.agent().prepare(&text, attachments)?;
                 let prompt: Vec<_> = blocks
                     .iter()
@@ -318,11 +337,20 @@ fn serve(directory: &Path, mode: ServeMode) -> Result<()> {
     );
     let interaction = agent.interaction();
     let journal = directory.join("journal");
+    let had_journal = journal.exists();
     let session = match (is_new, attach_id) {
-        (true, Some(acp_id)) => Session::attach(&journal, location.origin(), agent, acp_id)?,
-        (true, None) => Session::create(&journal, location.origin(), agent)?,
-        (false, _) => Session::reopen(&journal, location.origin(), agent)?,
-    };
+        (true, Some(acp_id)) => Session::attach(&journal, location.origin(), agent, acp_id),
+        (true, None) => Session::create(&journal, location.origin(), agent),
+        (false, _) => Session::reopen(&journal, location.origin(), agent),
+    }
+    .inspect_err(|_| {
+        // A session that never started has nothing to resume. Leaving its files
+        // would make every retry in this directory fail as an invalid journal.
+        if is_new && !had_journal {
+            let _ = fs::remove_file(&journal);
+            let _ = fs::remove_file(directory.join("launch.json"));
+        }
+    })?;
     let owner = Arc::new(Owner {
         discovery: json!({"version":1, "rex":location, "acp_session_id":session.binding().1, "prompt_capabilities":session.agent().capabilities()}),
         session: Mutex::new(session),
@@ -375,7 +403,7 @@ fn respond(mut stream: UnixStream, owner: &Owner) -> Result<()> {
 }
 
 fn read_request(stream: &mut UnixStream) -> Result<Request> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + REQUEST_DEADLINE;
     let mut request = Vec::new();
     let mut buffer = [0; 4096];
     loop {
@@ -384,7 +412,13 @@ fn read_request(stream: &mut UnixStream) -> Result<Request> {
             .filter(|duration| !duration.is_zero())
             .ok_or("Request timed out")?;
         stream.set_read_timeout(Some(time_left))?;
-        let count = stream.read(&mut buffer)?;
+        let count = stream
+            .read(&mut buffer)
+            .map_err(|error| match error.kind() {
+                // An expired socket timeout reads as EAGAIN, which tells a client nothing.
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "Request timed out".into(),
+                _ => Box::<dyn Error>::from(error),
+            })?;
         if count == 0 {
             return Ok(serde_json::from_slice(&request)?);
         }
@@ -398,7 +432,11 @@ fn read_request(stream: &mut UnixStream) -> Result<Request> {
 fn call(directory: &Path, request: &[u8]) -> Result<Value> {
     private_directory(directory, false)?;
     let mut stream = UnixStream::connect(directory.join("sock"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(125)))?;
+    // A submit is silent until its turn ends, however long that takes. The
+    // read still returns if the owner exits, because its socket closes.
+    let submit =
+        serde_json::from_slice::<Value>(request).is_ok_and(|value| value["op"] == "submit");
+    stream.set_read_timeout((!submit).then_some(Duration::from_secs(125)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(request)?;
     stream.shutdown(Shutdown::Write)?;

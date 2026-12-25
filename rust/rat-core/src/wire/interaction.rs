@@ -1,7 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use agent_client_protocol::{
@@ -49,6 +49,7 @@ struct Turn {
     text_budget: Budget,
     permissions: Vec<Permission>,
     next_permission: u64,
+    last_activity: Instant,
 }
 
 #[derive(Default)]
@@ -96,6 +97,7 @@ impl Interaction {
         else {
             return;
         };
+        turn.last_activity = Instant::now();
         match notification.update {
             SessionUpdate::AgentMessageChunk(chunk) => turn.message(chunk.content, "assistant"),
             SessionUpdate::AgentThoughtChunk(chunk) => turn.message(chunk.content, "thought"),
@@ -131,6 +133,7 @@ impl Interaction {
         }) else {
             return cancel_permission(reply);
         };
+        turn.last_activity = Instant::now();
         turn.prune_permissions();
         let mut option_ids = HashSet::new();
         if turn.permissions.len() >= 8
@@ -210,6 +213,8 @@ impl Interaction {
             .ok_or("Unknown permission option")?
             .option_id
             .clone();
+        // The agent resumes work now; time spent waiting on the user is not its idle time.
+        turn.last_activity = Instant::now();
         turn.permissions
             .remove(index)
             .reply
@@ -228,8 +233,49 @@ impl Interaction {
             .send_notification(CancelNotification::new(turn.session.clone()))
             .map_err(|_| "Could not queue ACP session/cancel")?;
         turn.stopping = true;
+        turn.last_activity = Instant::now();
         turn.cancel_permissions();
         Ok(())
+    }
+
+    /// Whether the agent has been silent past its limit. A turn waiting for the
+    /// user to answer a permission request is never stalled.
+    pub(super) fn stalled(&self, sent: Instant, idle: Duration, stopping: Duration) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let Some(turn) = state.turn.as_mut().filter(|turn| turn.connection.is_some()) else {
+            return sent.elapsed() > idle;
+        };
+        turn.prune_permissions();
+        if !turn.permissions.is_empty() {
+            return false;
+        }
+        turn.last_activity.elapsed() > if turn.stopping { stopping } else { idle }
+    }
+
+    /// Ends a turn the agent answered with an error. The partial reply is kept
+    /// with the error appended. An error that answers a stop is a cancellation.
+    pub(super) fn fail(&self, message: &str) -> Option<(String, Vec<Value>, bool)> {
+        let stopping = {
+            let mut state = self.0.lock().unwrap();
+            let turn = state
+                .turn
+                .as_mut()
+                .filter(|turn| turn.connection.is_some())?;
+            if !turn.stopping {
+                let gap = if turn.reply.is_empty() { "" } else { "\n\n" };
+                let note = format!("{gap}[The agent reported an error: {message}]");
+                turn.message(note.into(), "assistant");
+            }
+            turn.stopping
+        };
+        let reason = stopping.then_some(StopReason::Cancelled);
+        let (text, blocks) = self.finish(reason, None)?;
+        if !stopping {
+            if let Some(turn) = self.0.lock().unwrap().turn.as_mut() {
+                turn.error = Some("Agent reported an error");
+            }
+        }
+        Some((text, blocks, stopping))
     }
 
     pub(super) fn finish(
@@ -239,9 +285,7 @@ impl Interaction {
     ) -> Option<(String, Vec<Value>)> {
         let mut state = self.0.lock().unwrap();
         let turn = state.turn.as_mut()?;
-        if turn.connection.take().is_none() {
-            return None;
-        }
+        turn.connection.take()?;
         turn.cancel_permissions();
         turn.stopping = false;
         turn.stop_reason = reason;
@@ -279,6 +323,7 @@ impl Turn {
             text_budget: Budget::default(),
             permissions: Vec::new(),
             next_permission: 0,
+            last_activity: Instant::now(),
         }
     }
 
@@ -404,6 +449,16 @@ mod tests {
             turn.blocks.last().unwrap()["content"]["text"],
             "Final answer"
         );
+    }
+
+    #[test]
+    fn a_turn_without_a_live_connection_stalls_on_time_since_it_was_sent() {
+        let interaction = Interaction::default();
+        let (idle, stop) = (Duration::from_millis(20), Duration::from_millis(20));
+        assert!(!interaction.stalled(Instant::now(), Duration::from_secs(60), stop));
+        let sent = Instant::now();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(interaction.stalled(sent, idle, stop));
     }
 
     #[test]

@@ -118,7 +118,7 @@ describe("RatChatClient HTTP & mock operations", () => {
     });
   });
 
-  it("marks 4xx errors as definitive and 5xx errors as non-definitive", async () => {
+  it("treats 4xx, 502 and 503 as definitive and other 5xx errors as unconfirmed", async () => {
     const client409 = createRatChatClient({
       token: null,
       mock: false,
@@ -134,8 +134,11 @@ describe("RatChatClient HTTP & mock operations", () => {
       definitive: true,
     });
 
-    const err503 = new RatApiError("Down", 503);
-    expect(err503.definitive).toBe(false);
+    // The bridge answers 502/503 only when it did not act on the request.
+    expect(new RatApiError("Owner unavailable.", 503).definitive).toBe(true);
+    expect(new RatApiError("Failed to interrupt TUI.", 502).definitive).toBe(true);
+    expect(new RatApiError("Internal error.", 500).definitive).toBe(false);
+    expect(new RatApiError("Network", 0).definitive).toBe(false);
   });
 
   it("normalizes both tuple and object permission offers", () => {

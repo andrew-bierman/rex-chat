@@ -5,6 +5,7 @@ import {
   canStopTurn,
   emptyStateCopy,
   extractLiveTurnView,
+  isSendSettled,
   isTrustedClick,
   mapToolStatusToPartState,
   mergeChatState,
@@ -192,6 +193,17 @@ describe("mergeChatState history", () => {
     expect(merged?.completedTurns).not.toBe(known);
   });
 
+  it("takes the incoming version of a turn that kept growing", () => {
+    const grown = { prompt: "p1", reply: "r1 and the rest" };
+    const merged = mergeChatState(null, makeState({ history: [turn(0), grown] }), [turn(0), turn(1)]);
+    expect(merged?.completedTurns).toEqual([turn(0), grown]);
+  });
+
+  it("drops turns the server no longer reports", () => {
+    const merged = mergeChatState(null, makeState({ history: [turn(2)] }), [turn(0), turn(1)]);
+    expect(merged?.completedTurns).toEqual([turn(2)]);
+  });
+
   it("does not splice in turns from beyond a gap", () => {
     const merged = mergeChatState(
       null,
@@ -267,5 +279,21 @@ describe("emptyStateCopy", () => {
       title: "Chat unavailable",
       description: "Unauthorized",
     });
+  });
+});
+
+describe("isSendSettled", () => {
+  it("recognizes an outcome that arrived before the POST response", () => {
+    expect(isSendSettled(makeState({ revision: 5, submission: "rejected" }), 4)).toBe(true);
+  });
+
+  it("ignores the outcome of an earlier send", () => {
+    expect(isSendSettled(makeState({ revision: 3, submission: "complete" }), 4)).toBe(false);
+  });
+
+  it("waits while the send is pending or has no outcome", () => {
+    expect(isSendSettled(makeState({ revision: 4, pending: "hi", submission: "complete" }), 4)).toBe(false);
+    expect(isSendSettled(makeState({ revision: 4, submission: null }), 4)).toBe(false);
+    expect(isSendSettled(null, 4)).toBe(false);
   });
 });

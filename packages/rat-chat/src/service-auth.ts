@@ -36,30 +36,72 @@ function writeServiceConfig(configPath: string, hostId: string, token: string): 
   }
 }
 
-export function loadOrCreateServiceConfig(configPath = defaultServiceConfigPath()): ServiceConfig {
-  const resolved = path.resolve(configPath);
-  if (fs.existsSync(resolved)) {
+/**
+ * Reads the config, or returns null when there is none yet. Any other problem
+ * throws: replacing a file that is damaged, unreadable or not ours would lose
+ * its contents and unpair every client.
+ */
+function readServiceConfig(resolved: string): ServiceConfig | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(resolved, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+  let parsed: Partial<Record<string, unknown>> | null = null;
+  try {
+    parsed = JSON.parse(raw) as Partial<Record<string, unknown>> | null;
+  } catch {
+    // reported below
+  }
+  const hostId = parsed?.host_id;
+  const token = parsed?.token;
+  if (typeof hostId !== "string" || typeof token !== "string" || token.length < 16) {
+    throw new Error(
+      `${resolved} is not a valid rat-service config. Fix it, or delete it to create a new host identity.`,
+    );
+  }
+  try {
+    // The file holds a secret; tighten one that was copied or edited by hand.
+    if ((fs.statSync(resolved).mode & 0o077) !== 0) fs.chmodSync(resolved, 0o600);
+  } catch {
+    // ignore on platforms without POSIX chmod support
+  }
+  return { host_id: hostId, token, configPath: resolved };
+}
+
+/** Returns the live token, re-reading the config whenever the file is replaced. */
+export function watchServiceToken(configPath: string, initialToken: string): () => string {
+  const stamp = (): string => {
+    const stat = fs.statSync(configPath);
+    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  };
+  let token = initialToken;
+  let seen = "";
+  return () => {
     try {
-      const raw = fs.readFileSync(resolved, "utf8");
-      const parsed = JSON.parse(raw) as unknown;
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        typeof (parsed as Record<string, unknown>).host_id === "string" &&
-        typeof (parsed as Record<string, unknown>).token === "string" &&
-        ((parsed as Record<string, unknown>).token as string).length >= 16
-      ) {
-        return {
-          host_id: (parsed as Record<string, unknown>).host_id as string,
-          token: (parsed as Record<string, unknown>).token as string,
-          configPath: resolved,
-        };
+      const next = stamp();
+      if (next !== seen) {
+        token = readServiceConfig(configPath)?.token ?? token;
+        seen = next;
       }
     } catch {
-      // Fall through and recreate invalid config
+      // Missing or damaged config: keep the last token that worked.
     }
-  }
+    return token;
+  };
+}
+
+/** Builds an http URL for a bind address, bracketing IPv6 literals. */
+export function formatHostUrl(host: string, port: number): string {
+  return `http://${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`;
+}
+
+export function loadOrCreateServiceConfig(configPath = defaultServiceConfigPath()): ServiceConfig {
+  const resolved = path.resolve(configPath);
+  const existing = readServiceConfig(resolved);
+  if (existing) return existing;
   const hostId = crypto.randomUUID();
   const token = crypto.randomBytes(32).toString("hex");
   writeServiceConfig(resolved, hostId, token);

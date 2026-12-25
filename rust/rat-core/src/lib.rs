@@ -45,7 +45,9 @@ impl fmt::Display for Failure {
             Self::BindingMismatch => f.write_str("Rex origin differs from the saved binding"),
             Self::UnresolvedTurn => f.write_str("Previous prompt outcome is unknown"),
             Self::ResumeUnavailable => f.write_str("The saved ACP session cannot be restored"),
-            Self::ResumeUnsupported => f.write_str("The agent does not advertise ACP session/resume or session/load"),
+            Self::ResumeUnsupported => {
+                f.write_str("The agent does not advertise ACP session/resume or session/load")
+            }
             Self::Cancelled => f.write_str("ACP turn cancelled"),
             Self::AgentFailed => f.write_str("ACP agent request failed"),
         }
@@ -96,7 +98,11 @@ const FORMAT: &str = "rat-proof-1";
 impl<A: Acp> Session<A> {
     /// This is the only creation path. Reserve the journal before asking the agent.
     pub fn create(path: &Path, origin: RexOrigin, mut agent: A) -> Result<Self, Failure> {
-        if origin.fields().iter().any(|id| id.is_empty() || id.contains('\0')) {
+        if origin
+            .fields()
+            .iter()
+            .any(|id| id.is_empty() || id.contains('\0'))
+        {
             return Err(Failure::InvalidField);
         }
         let mut journal = OpenOptions::new()
@@ -128,7 +134,10 @@ impl<A: Acp> Session<A> {
         mut agent: A,
         acp_id: String,
     ) -> Result<Self, Failure> {
-        if origin.fields().iter().any(|id| id.is_empty() || id.contains('\0'))
+        if origin
+            .fields()
+            .iter()
+            .any(|id| id.is_empty() || id.contains('\0'))
             || acp_id.is_empty()
             || acp_id.contains('\0')
         {
@@ -170,10 +179,13 @@ impl<A: Acp> Session<A> {
                 return Err(Failure::BindingMismatch);
             }
         }
-        let acp_id = journal_text(fields
-            .next()
-            .filter(|id| !id.is_empty())
-            .ok_or(Failure::InvalidJournal)?)?.to_owned();
+        let acp_id = journal_text(
+            fields
+                .next()
+                .filter(|id| !id.is_empty())
+                .ok_or(Failure::InvalidJournal)?,
+        )?
+        .to_owned();
         let mut turns = Vec::new();
         while let Some(prompt) = fields.next() {
             let reply = fields.next().ok_or(Failure::UnresolvedTurn)?;
@@ -181,7 +193,11 @@ impl<A: Acp> Session<A> {
             // one NUL-delimited field, so a partial write cannot commit its text alone.
             let mut parts = reply.splitn(2, |byte| *byte == 0xff);
             let reply = parts.next().unwrap_or_default();
-            let rich = parts.next().map(journal_text).transpose()?.map(str::to_owned);
+            let rich = parts
+                .next()
+                .map(journal_text)
+                .transpose()?
+                .map(str::to_owned);
             turns.push(Turn {
                 prompt: journal_text(prompt)?.to_owned(),
                 reply: journal_text(reply)?.to_owned(),
@@ -203,6 +219,16 @@ impl<A: Acp> Session<A> {
         &self.agent
     }
 
+    /// Reconnects the agent to this exact ACP session after its process ended
+    /// between turns. Nothing is journaled, so a failure here leaves the
+    /// session as it was.
+    pub fn restore_agent(&mut self) -> Result<(), Failure> {
+        if self.unresolved {
+            return Err(Failure::UnresolvedTurn);
+        }
+        self.agent.restore_exact(&self.acp_id)
+    }
+
     pub fn binding(&self) -> (&RexOrigin, &str) {
         (&self.origin, &self.acp_id)
     }
@@ -213,7 +239,9 @@ impl<A: Acp> Session<A> {
 
     /// An interrupted or failed submission leaves a durable pending prompt.
     pub fn submit(&mut self, prompt: &str) -> Result<(), Failure> {
-        self.submit_with(prompt, |agent, id| agent.prompt(id, prompt).map(|reply| (reply, None)))
+        self.submit_with(prompt, |agent, id| {
+            agent.prompt(id, prompt).map(|reply| (reply, None))
+        })
     }
 
     pub fn submit_with(

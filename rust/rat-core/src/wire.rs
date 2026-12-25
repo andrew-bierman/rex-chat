@@ -5,9 +5,10 @@ pub use content::{Attachment, MAX_RICH_REQUEST};
 pub use interaction::Interaction;
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, SyncSender},
+    pin::pin,
+    sync::mpsc::{self, RecvTimeoutError, SyncSender},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agent_client_protocol::{
@@ -25,7 +26,7 @@ use agent_client_protocol::{
 use futures::{
     channel::mpsc::{unbounded, UnboundedSender},
     executor::block_on,
-    future::{AbortHandle, Abortable},
+    future::{select, AbortHandle, Abortable, Either},
     StreamExt,
 };
 
@@ -34,8 +35,42 @@ use serde_json::{json, Value};
 
 type Reply = Result<(PromptReply, Vec<Value>), Failure>;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const TURN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Covers launching the agent, which can include a cold interpreter or package start.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+/// A turn has no wall-clock limit: real agent work routinely runs for many
+/// minutes. It only ends when the agent has been silent for this long while
+/// nothing waits on the user. `RAT_TURN_IDLE_SECS` overrides it.
+const TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long an agent may stay silent after `session/cancel`.
+const STOP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TURN_POLL: Duration = Duration::from_millis(250);
+
+fn turn_idle_timeout() -> Duration {
+    std::env::var("RAT_TURN_IDLE_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(TURN_IDLE_TIMEOUT, Duration::from_secs)
+}
+
+/// Whether a prompt error means no answer arrived, rather than an error the agent sent.
+fn connection_lost(error: &agent_client_protocol::Error) -> bool {
+    agent_client_protocol::is_incoming_transport_closed(error)
+        || error
+            .data
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|data| data.contains("never received"))
+}
+
+fn agent_error_text(error: &agent_client_protocol::Error) -> String {
+    let detail = error.data.as_ref().and_then(Value::as_str);
+    let text = match detail {
+        Some(detail) if detail != error.message => format!("{}: {detail}", error.message),
+        _ => error.message.clone(),
+    };
+    text.chars().take(2000).collect()
+}
 
 enum Open {
     New,
@@ -66,7 +101,7 @@ impl Drop for Worker {
 /// Constructing an adapter does not launch anything. Session creation or
 /// reopen starts the child only after the journal owner acquires its lock.
 pub struct StdioAcp {
-    launch: Option<(AcpAgentConfig, PathBuf)>,
+    launch: (AcpAgentConfig, PathBuf),
     worker: Option<Worker>,
     interaction: Interaction,
     capabilities: PromptCapabilities,
@@ -75,7 +110,7 @@ pub struct StdioAcp {
 impl StdioAcp {
     pub fn new(config: AcpAgentConfig, cwd: PathBuf) -> Self {
         Self {
-            launch: Some((config, cwd)),
+            launch: (config, cwd),
             worker: None,
             interaction: Interaction::default(),
             capabilities: PromptCapabilities::default(),
@@ -118,7 +153,9 @@ impl StdioAcp {
     }
 
     fn open(&mut self, open: Open) -> Result<String, Failure> {
-        let (config, cwd) = self.launch.take().ok_or(Failure::AgentFailed)?;
+        // One child at a time: a dead worker is reaped before its replacement starts.
+        drop(self.worker.take());
+        let (config, cwd) = self.launch.clone();
         if !cwd.is_absolute() {
             return Err(Failure::AgentFailed);
         }
@@ -210,7 +247,15 @@ impl StdioAcp {
                             return Ok(());
                         }
 
-                        while let Some(request) = requests.next().await {
+                        loop {
+                            // An agent that exits between turns closes its output. The SDK
+                            // does not cancel this wait for that, so watch for it here:
+                            // ending the worker is what lets the owner start a new agent.
+                            let closed = pin!(connection.incoming_closed());
+                            let request = match select(requests.next(), closed).await {
+                                Either::Left((Some(request), _)) => request,
+                                _ => break,
+                            };
                             if request.session != session.to_string() {
                                 let _ = request.reply.send(Err(Failure::AgentFailed));
                                 break;
@@ -231,6 +276,14 @@ impl StdioAcp {
                                             },
                                             blocks,
                                         )
+                                    })
+                                    .ok_or(Failure::AgentFailed),
+                                // The agent answered, so the outcome is known: this turn
+                                // failed. Record it and keep the session usable.
+                                Err(error) if !connection_lost(&error) => interaction
+                                    .fail(&agent_error_text(&error))
+                                    .map(|(text, blocks, cancelled)| {
+                                        (PromptReply { text, cancelled }, blocks)
                                     })
                                     .ok_or(Failure::AgentFailed),
                                 Err(_) => {
@@ -284,6 +337,17 @@ impl Acp for StdioAcp {
 }
 
 impl StdioAcp {
+    /// False once the agent process or its ACP connection has ended.
+    pub fn is_alive(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            !worker.prompts.is_closed()
+                && worker
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
+        })
+    }
+
     pub fn send(&mut self, session: &str, blocks: Vec<ContentBlock>) -> Reply {
         let worker = self.worker.as_ref().ok_or(Failure::AgentFailed)?;
         let (reply, response) = mpsc::sync_channel(1);
@@ -295,13 +359,23 @@ impl StdioAcp {
                 reply,
             })
             .map_err(|_| Failure::AgentFailed)?;
-        match response.recv_timeout(TURN_TIMEOUT) {
-            Ok(result) => result,
-            Err(_) => {
-                drop(self.worker.take());
-                self.interaction
-                    .finish(None, Some("ACP prompt timed out or disconnected"));
-                Err(Failure::AgentFailed)
+        let idle_limit = turn_idle_timeout();
+        let sent = Instant::now();
+        loop {
+            match response.recv_timeout(TURN_POLL) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout)
+                    if !self.interaction.stalled(
+                        sent,
+                        idle_limit,
+                        STOP_IDLE_TIMEOUT.min(idle_limit),
+                    ) => {}
+                Err(_) => {
+                    drop(self.worker.take());
+                    self.interaction
+                        .finish(None, Some("ACP prompt timed out or disconnected"));
+                    return Err(Failure::AgentFailed);
+                }
             }
         }
     }
