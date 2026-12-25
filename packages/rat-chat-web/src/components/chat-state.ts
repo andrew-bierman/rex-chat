@@ -137,6 +137,26 @@ export function extractLiveTurnView(turn: ActiveTurn): LiveTurnView {
   };
 }
 
+/**
+ * Copy for the empty transcript. Until the first state arrives the chat is not
+ * ready, so say whether it is still connecting or has failed to connect.
+ */
+export function emptyStateCopy(
+  connected: boolean,
+  notice: string,
+): { title: string; description: string } {
+  if (connected) {
+    return {
+      title: "Ready to chat",
+      description: "Send a prompt, attach context, or inspect tool approvals.",
+    };
+  }
+  if (notice) {
+    return { title: "Chat unavailable", description: notice };
+  }
+  return { title: "Connecting…", description: "Waiting for the chat session." };
+}
+
 export function canSendPrompt(params: {
   state: ChatState | null;
   text: string;

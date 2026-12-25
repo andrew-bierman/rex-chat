@@ -2,7 +2,10 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-fixture="$(mktemp -d "${TMPDIR:-/tmp}/rat-setup-test.XXXXXX")"
+# Default under ~/.cache like the other test scripts; /tmp is RAM-backed on Linux.
+tmp_root="${TMPDIR:-$HOME/.cache/rat/tmp}"
+mkdir -p "$tmp_root"
+fixture="$(mktemp -d "$tmp_root/rat-setup-test.XXXXXX")"
 trap 'rm -rf "$fixture"' EXIT
 checkout="$fixture/checkout with spaces"
 mkdir -p "$checkout/scripts" "$fixture/bin"

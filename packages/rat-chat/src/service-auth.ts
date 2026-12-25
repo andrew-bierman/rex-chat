@@ -18,11 +18,21 @@ function writeServiceConfig(configPath: string, hostId: string, token: string): 
   const dir = path.dirname(configPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const payload = JSON.stringify({ host_id: hostId, token }, null, 2) + "\n";
-  fs.writeFileSync(configPath, payload, { encoding: "utf8", mode: 0o600 });
+  // Write beside the target and rename over it, so a reader never sees a
+  // truncated file. A half-written config reads as invalid, and an invalid
+  // config is replaced with a new host identity, which unpairs every client.
+  const tmpPath = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.chmodSync(configPath, 0o600);
-  } catch {
-    // ignore on platforms without POSIX chmod support
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore on platforms without POSIX chmod support
+    }
+    fs.renameSync(tmpPath, configPath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
   }
 }
 

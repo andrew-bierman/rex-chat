@@ -59,16 +59,18 @@ interface ParsedArgs {
 }
 
 export function parseCliArgs(argv: string[]): ParsedArgs {
-  if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
-    return { command: "help", ownerBin: "rat-rex-owner", transparent: false, port: 0, agentArgs: [] };
-  }
-  if (argv.includes("--version") || argv.includes("-v")) {
-    return { command: "version", ownerBin: "rat-rex-owner", transparent: false, port: 0, agentArgs: [] };
-  }
-
+  // Split at "--" first: everything after it belongs to the agent command, so
+  // an agent's own -h/-v/--help/--version must not be read as rat-chat's.
   const dashDash = argv.indexOf("--");
   const mainArgs = dashDash >= 0 ? argv.slice(0, dashDash) : argv;
   const agentArgs = dashDash >= 0 ? argv.slice(dashDash + 1) : [];
+
+  if (mainArgs.length === 0 || mainArgs.includes("--help") || mainArgs.includes("-h")) {
+    return { command: "help", ownerBin: "rat-rex-owner", transparent: false, port: 0, agentArgs: [] };
+  }
+  if (mainArgs.includes("--version") || mainArgs.includes("-v")) {
+    return { command: "version", ownerBin: "rat-rex-owner", transparent: false, port: 0, agentArgs: [] };
+  }
 
   const cmd = mainArgs[0];
   if (cmd === "setup") {
@@ -254,6 +256,10 @@ function runSetup(): number {
       stdio: "inherit",
       env: setupEnv,
     });
+    if (res.error) {
+      process.stderr.write(`rat-chat: setup needs "bun" on PATH (${res.error.message}).\n`);
+      return 1;
+    }
     if (res.status !== 0) {
       return res.status ?? 1;
     }
@@ -265,6 +271,10 @@ function runSetup(): number {
         stdio: "inherit",
         env: setupEnv,
       });
+      if (postRes.error) {
+        process.stderr.write(`rat-chat: setup needs "node" on PATH (${postRes.error.message}).\n`);
+        return 1;
+      }
       if (postRes.status !== 0) {
         return postRes.status ?? 1;
       }

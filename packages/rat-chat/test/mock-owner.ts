@@ -19,6 +19,47 @@ export interface MockOwnerController {
   close(): Promise<void>;
 }
 
+// The real owner decodes attachments as a tagged enum with deny_unknown_fields
+// (rust/rat-core/src/wire/content.rs). Mirror that here so a bridge that sends
+// any other shape fails the same way it would against the real owner.
+const OWNER_ATTACHMENT_FIELDS: Record<string, string[]> = {
+  resource_link: ["name", "size", "type", "uri"],
+  resource: ["text", "type", "uri"],
+  image: ["data", "mimeType", "type"],
+};
+
+function attachmentShapeError(attachments: unknown): string | null {
+  if (attachments === undefined) return null;
+  if (!Array.isArray(attachments)) return "invalid type: expected a sequence";
+  for (const item of attachments) {
+    const record = (item ?? {}) as Record<string, unknown>;
+    const fields = OWNER_ATTACHMENT_FIELDS[String(record.type)];
+    if (!fields) {
+      return `unknown variant \`${String(record.type)}\`, expected one of \`resource_link\`, \`resource\`, \`image\``;
+    }
+    const keys = Object.keys(record).sort();
+    if (keys.join(",") !== fields.join(",")) {
+      return `unknown or missing field in ${String(record.type)} attachment`;
+    }
+  }
+  return null;
+}
+
+/** Polls until `predicate` returns a truthy value, instead of sleeping a fixed time. */
+export async function waitFor<T>(
+  predicate: () => T | Promise<T>,
+  timeoutMs = 3_000,
+  label = "condition",
+): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await predicate();
+    if (value) return value as NonNullable<T>;
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 export function makeTempStateDir(prefix = "rc"): string {
   const base = process.env.TMPDIR || path.join(os.homedir(), ".cache", "rat-pixel", "tmp");
   fs.mkdirSync(base, { recursive: true });
@@ -46,6 +87,9 @@ export async function startMockOwner(
 
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     const chunks: Buffer[] = [];
+    // A client that gives up (timeout, teardown) closes its end first; a late
+    // reply then fails with EPIPE, which must not surface as an unhandled error.
+    socket.on("error", () => {});
     socket.on("data", (chunk) => chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk));
     socket.on("end", () => {
       let req: RecordedCall;
@@ -83,6 +127,11 @@ export async function startMockOwner(
       }
 
       if (req.op === "submit") {
+        const shapeError = attachmentShapeError(req.attachments);
+        if (shapeError) {
+          socket.end(JSON.stringify({ error: shapeError }));
+          return;
+        }
         pendingSubmitResolve = (res) => {
           if (!socket.destroyed) {
             socket.end(JSON.stringify(res));

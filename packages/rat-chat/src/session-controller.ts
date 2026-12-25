@@ -1,3 +1,4 @@
+import { toOwnerAttachments } from "./attachments";
 import { OwnerClient, OwnerError, type DiscoverResult, type ReplayTurn, type TurnSnapshot } from "./owner";
 import type { ChatStateSnapshot, OfferItem } from "./server";
 import type { HostSseEvent, SessionLocation, SessionSummary } from "./service-types";
@@ -9,11 +10,19 @@ export const PERMISSION_LABELS: Record<string, string> = {
   reject_always: "Always reject",
 };
 
+/**
+ * Owner errors that are raised before the prompt is journaled or dispatched.
+ * The prompt certainly did not reach the agent, so the send is "rejected" and
+ * the composer stays usable. Any other failure is treated as unconfirmed.
+ */
 export const PRE_SEND_ERRORS = new Set([
   "Invalid ACP attachment",
   "Invalid ACP prompt",
   "Agent does not support embedded file context",
   "Agent does not support prompt images",
+  "Rat owner is busy",
+  "Request exceeds 2 MiB",
+  "Too many Rat clients",
 ]);
 
 export function buildOffers(turn: TurnSnapshot | null): OfferItem[] {
@@ -303,10 +312,9 @@ export class OwnerSessionController implements SessionController {
     if (attachmentList.length > 8) {
       return { status: 400, body: { error: "Attach at most 8 items." } };
     }
-    for (const item of attachmentList) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) {
-        return { status: 400, body: { error: "Invalid attachment item." } };
-      }
+    const converted = toOwnerAttachments(attachmentList);
+    if (!converted.ok) {
+      return { status: 400, body: { error: converted.error } };
     }
     if (text.trim().length === 0 && attachmentList.length === 0) {
       return { status: 400, body: { error: "Enter a message or attach a file." } };
@@ -331,7 +339,7 @@ export class OwnerSessionController implements SessionController {
     this.notifyListeners();
 
     void this.owner
-      .submit(text, attachmentList.length > 0 ? attachmentList : undefined)
+      .submit(text, converted.attachments.length > 0 ? converted.attachments : undefined)
       .then(
         async (envelope) => {
           this.pending = null;

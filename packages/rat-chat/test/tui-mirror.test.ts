@@ -147,4 +147,75 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     expect(focusRes.status).toBe(200);
     expect(focuses).toBe(1);
   });
+
+  test("mirror bridge refuses requests without the token or the panel header and types nothing", async () => {
+    const typed: string[] = [];
+    const transport: MirrorTransport = {
+      async paste(text) {
+        typed.push(`paste:${text}`);
+      },
+      async pressEnter() {
+        typed.push("enter");
+      },
+      async sendInterrupt() {
+        typed.push("interrupt");
+      },
+      async focusTarget() {
+        typed.push("focus");
+      },
+      async readTranscript() {
+        return { title: "T", agent: "agy", rawText: "❯ hi\nhello\n", busy: false };
+      },
+    };
+    const bridge = await startMirrorBridgeServer({ transport, activePollMs: 20, idlePollMs: 40, enterDelayMs: 1 });
+    cleanups.push(() => bridge.stop(true));
+
+    const body = JSON.stringify({ text: "rm -rf ~", revision: 0 });
+    const json = { "Content-Type": "application/json" };
+    const mutations: Array<[string, string | undefined]> = [
+      ["/api/send", body],
+      ["/api/stop", undefined],
+      ["/api/focus", undefined],
+    ];
+    const attempts: Array<{ name: string; headers: Record<string, string>; status: number }> = [
+      { name: "no credentials", headers: {}, status: 401 },
+      { name: "wrong token", headers: { "X-Rat-Token": "nope", "X-Rat-Panel": "1" }, status: 401 },
+      { name: "token without panel header", headers: { "X-Rat-Token": bridge.token }, status: 403 },
+      { name: "cookie without panel header", headers: { Cookie: `rat_panel=${bridge.token}` }, status: 403 },
+      { name: "wrong cookie", headers: { Cookie: "rat_panel=nope", "X-Rat-Panel": "1" }, status: 401 },
+    ];
+
+    for (const attempt of attempts) {
+      for (const [route, payload] of mutations) {
+        const res = await fetch(`${bridge.origin}${route}`, {
+          method: "POST",
+          headers: { ...json, ...attempt.headers },
+          body: payload,
+        });
+        expect(`${attempt.name} ${route} ${res.status}`).toBe(`${attempt.name} ${route} ${attempt.status}`);
+      }
+      const state = await fetch(`${bridge.origin}/api/state`, { headers: attempt.headers });
+      expect(`${attempt.name} /api/state ${state.status}`).toBe(`${attempt.name} /api/state ${attempt.status}`);
+    }
+
+    // A token in the query string is only honoured on the event stream.
+    const queryOnSend = await fetch(`${bridge.origin}/api/send?token=${bridge.token}`, {
+      method: "POST",
+      headers: json,
+      body,
+    });
+    expect(queryOnSend.status).toBe(401);
+    const badQueryEvents = await fetch(`${bridge.origin}/api/events?token=nope`);
+    expect(badQueryEvents.status).toBe(401);
+    const noTokenEvents = await fetch(`${bridge.origin}/api/events`);
+    expect(noTokenEvents.status).toBe(401);
+
+    expect(typed).toEqual([]);
+
+    // The same request with both credentials is accepted.
+    const ok = await fetch(`${bridge.origin}/api/state`, {
+      headers: { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1" },
+    });
+    expect(ok.status).toBe(200);
+  });
 });

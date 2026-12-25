@@ -179,3 +179,13 @@ All per-session endpoints preserve the `ChatStateSnapshot` schema and optimistic
 | `POST /v1/sessions/:id/send` | `{ "text": "...", "attachments": [...], "revision": 3 }` *(optional `revision`)* | `202` `ChatStateSnapshot`, `400`, `409`, `503` |
 | `POST /v1/sessions/:id/permission` | `{ "turn_id": "...", "permission_id": 1, "option_id": "allow_once", "revision": 4 }` | `202` `ChatStateSnapshot`, `400`, `409` (stale revision / expired turn / invalid offer), `503` |
 | `POST /v1/sessions/:id/stop` | `{ "turn_id": "...", "revision": 4 }` | `202` `ChatStateSnapshot`, `400`, `409` (stale revision / expired turn), `503` |
+
+Each item in `attachments` (at most 8) is one of:
+
+| Shape | Meaning |
+| --- | --- |
+| `{ "type": "reference", "path": "/abs/or/~/path.md" }` | A file on the service host, sent to the agent as a link. The path must name an existing file. |
+| `{ "type": "text", "name": "notes.md", "text": "..." }` | Text embedded in the prompt. |
+| `{ "type": "image", "mimeType": "image/png", "data": "<base64>" }` | A PNG or JPEG image. |
+
+The service converts these to the owner's `resource_link`, `resource` and `image` forms, which are also accepted as-is. An item it cannot convert (unknown `type`, missing file, relative path) is a `400` and nothing is sent to the agent.

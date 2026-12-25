@@ -1,0 +1,130 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/**
+ * Attachment shapes the owner accepts on `submit`. The owner decodes these
+ * with `deny_unknown_fields` (rust/rat-core/src/wire/content.rs), so each
+ * object must carry exactly these keys.
+ */
+export type OwnerAttachment =
+  | { type: "resource_link"; uri: string; name: string; size: number }
+  | { type: "resource"; uri: string; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+export type AttachmentConversion =
+  | { ok: true; attachments: OwnerAttachment[] }
+  | { ok: false; error: string };
+
+// Bytes the owner's file URI parser accepts unescaped, besides "/".
+const URI_SAFE = /[A-Za-z0-9\-._~:@!$&'()*+,;=]/;
+
+/** Builds a `file://` URI for an absolute path, escaping what the owner would reject. */
+export function fileUri(absolutePath: string): string {
+  const segments = absolutePath.split("/").map((segment) => {
+    let out = "";
+    for (const byte of Buffer.from(segment, "utf8")) {
+      const char = String.fromCharCode(byte);
+      out += byte < 0x80 && URI_SAFE.test(char) ? char : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+    }
+    return out;
+  });
+  return `file://${segments.join("/")}`;
+}
+
+function expandHome(input: string): string {
+  if (input === "~") return os.homedir();
+  if (input.startsWith("~/")) return path.join(os.homedir(), input.slice(2));
+  return input;
+}
+
+function convertOne(item: unknown): OwnerAttachment | string {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return "Invalid attachment item.";
+  }
+  const record = item as Record<string, unknown>;
+
+  switch (record.type) {
+    // Shapes the web composer sends.
+    case "reference": {
+      if (typeof record.path !== "string" || record.path.trim().length === 0) {
+        return "A file reference needs a path.";
+      }
+      const expanded = expandHome(record.path.trim());
+      if (!path.isAbsolute(expanded)) {
+        return `File reference must be an absolute path: ${record.path}`;
+      }
+      const resolved = path.resolve(expanded);
+      let size: number;
+      try {
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile()) {
+          return `File reference is not a file: ${record.path}`;
+        }
+        size = stat.size;
+      } catch {
+        return `File reference not found: ${record.path}`;
+      }
+      return { type: "resource_link", uri: fileUri(resolved), name: path.basename(resolved), size };
+    }
+    case "text": {
+      if (typeof record.name !== "string" || typeof record.text !== "string") {
+        return "A text attachment needs a name and text.";
+      }
+      const name = path.basename(record.name.trim());
+      if (!name || name === "." || name === "..") {
+        return "A text attachment needs a file name.";
+      }
+      // A browser-picked file has no path, only a name. The owner wants a
+      // file URI to label the embedded text, so the name stands in as one.
+      return { type: "resource", uri: fileUri(`/${name}`), text: record.text };
+    }
+    case "image": {
+      if (typeof record.data !== "string" || typeof record.mimeType !== "string") {
+        return "An image attachment needs data and mimeType.";
+      }
+      return { type: "image", data: record.data, mimeType: record.mimeType };
+    }
+    // Shapes already in the owner's form, as the Swift client sends them.
+    case "resource_link": {
+      if (
+        typeof record.uri !== "string" ||
+        typeof record.name !== "string" ||
+        typeof record.size !== "number" ||
+        !Number.isSafeInteger(record.size) ||
+        record.size < 0
+      ) {
+        return "A resource_link attachment needs uri, name and size.";
+      }
+      return { type: "resource_link", uri: record.uri, name: record.name, size: record.size };
+    }
+    case "resource": {
+      if (typeof record.uri !== "string" || typeof record.text !== "string") {
+        return "A resource attachment needs uri and text.";
+      }
+      return { type: "resource", uri: record.uri, text: record.text };
+    }
+    default:
+      return `Unsupported attachment type: ${typeof record.type === "string" ? record.type : "(missing)"}`;
+  }
+}
+
+/**
+ * Converts attachments from a client into the owner's wire form.
+ *
+ * The web composer sends `{type:"reference",path}` and `{type:"text",name,text}`;
+ * the owner only knows `resource_link`, `resource` and `image`. Passing the
+ * composer shapes through unconverted makes the owner fail to decode the
+ * request, and that failure reads as an unconfirmed send that blocks the session.
+ */
+export function toOwnerAttachments(items: unknown[]): AttachmentConversion {
+  const attachments: OwnerAttachment[] = [];
+  for (const item of items) {
+    const converted = convertOne(item);
+    if (typeof converted === "string") {
+      return { ok: false, error: converted };
+    }
+    attachments.push(converted);
+  }
+  return { ok: true, attachments };
+}

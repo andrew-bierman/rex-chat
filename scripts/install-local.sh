@@ -35,7 +35,10 @@ cd "$ROOT"
 LOCAL_TMP="$ROOT/packages/rat-chat/.tmp"
 mkdir -p "$LOCAL_TMP"
 trap 'rm -rf "$LOCAL_TMP"' EXIT
-cargo build --release --jobs "${CARGO_BUILD_JOBS:-3}" --manifest-path rust/rat-core/Cargo.toml --locked --features acp-wire --bin rat-rex-owner
+# Pin the target dir: the install step below copies from this exact path, so a
+# CARGO_TARGET_DIR or [build] target-dir override would otherwise install
+# whatever stale binary an earlier build left here.
+cargo build --release --jobs "${CARGO_BUILD_JOBS:-3}" --manifest-path rust/rat-core/Cargo.toml --target-dir "$ROOT/rust/rat-core/target" --locked --features acp-wire --bin rat-rex-owner
 TMPDIR="$LOCAL_TMP" bun install --frozen-lockfile --cwd packages/rat-chat-web
 bun run --cwd packages/rat-chat-web build
 TMPDIR="$LOCAL_TMP" bun install --frozen-lockfile --cwd packages/rat-chat

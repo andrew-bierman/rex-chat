@@ -21,10 +21,16 @@ function CopyableUriPill({ label, uri }: { label?: string; uri?: string }) {
   const handleCopy = () => {
     const target = uri || label;
     if (!target || typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(target).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    navigator.clipboard.writeText(target).then(
+      () => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      },
+      () => {
+        // Clipboard access denied (no permission, or not a secure context).
+        setCopied(false);
+      },
+    );
   };
 
   return (

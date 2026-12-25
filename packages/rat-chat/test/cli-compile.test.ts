@@ -262,6 +262,19 @@ describe("compiled dist/rat-chat binary", () => {
     expect(parsed.agentArgs).toEqual(["/usr/bin/agy", "acp"]);
   });
 
+  test("parseCliArgs leaves help and version flags after -- to the agent", async () => {
+    const { parseCliArgs } = await import("../src/cli");
+    for (const flag of ["-v", "--version", "-h", "--help"]) {
+      const parsed = parseCliArgs(["new", "/tmp/rat-state", "--", "/usr/bin/agent", "--serve", flag]);
+      expect(parsed.command).toBe("new");
+      expect(parsed.agentArgs).toEqual(["/usr/bin/agent", "--serve", flag]);
+    }
+    expect(parseCliArgs(["new", "/tmp/rat-state", "-v", "--", "/usr/bin/agent"]).command).toBe("version");
+    expect(parseCliArgs(["--help"]).command).toBe("help");
+    expect(parseCliArgs([]).command).toBe("help");
+    expect(parseCliArgs(["--", "/usr/bin/agent"]).command).toBe("help");
+  });
+
   test("parseCliArgs parses --origin-block on new and open", async () => {
     const { parseCliArgs } = await import("../src/cli");
     const newParsed = parseCliArgs([
