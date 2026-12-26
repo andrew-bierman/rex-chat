@@ -15,16 +15,16 @@ use std::{
     process::{Command, ExitCode},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, TryLockError,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agent_client_protocol::AcpAgentConfig;
 use rat_core::{
     wire::{Attachment, Interaction, StdioAcp, MAX_RICH_REQUEST},
-    Failure, RexOrigin, Session,
+    Failure, RexOrigin, Session, Turn,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,6 +36,8 @@ const REPLAY_PAGE_BYTES: usize = 12 * 1024 * 1024;
 /// about 1 MiB of text, so a page stays under that cap even after JSON escaping.
 const PLAIN_REPLAY_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a refused client may take to finish sending before it is cut off.
+const REFUSAL_LINGER: Duration = Duration::from_millis(100);
 const AGENT_LOST: &str = "The agent stopped and its session could not be restored";
 const USAGE: &str =
     "rat-rex-owner DIRECTORY create ABSOLUTE_AGENT [ARGS...] | attach ACP_SESSION_ID ABSOLUTE_AGENT [ARGS...] | resume | discover | focus | request";
@@ -148,12 +150,29 @@ enum Request {
 
 struct Owner {
     discovery: Value,
+    /// Held for as long as a turn runs.
     session: Mutex<Session<StdioAcp>>,
+    /// The session's recorded turns, readable while another one runs.
+    history: Mutex<Vec<Arc<Turn>>>,
     submission: Mutex<()>,
     interaction: Interaction,
 }
 
 impl Owner {
+    /// Waits until the recorded turns are at least as new as the live turn a
+    /// client can see. A turn stops being active just before it is recorded, so
+    /// a client that saw it end must not be told that nothing was added.
+    fn settle_history(&self) {
+        loop {
+            match self.session.try_lock() {
+                Err(TryLockError::WouldBlock) if !self.interaction.is_active() => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => return,
+            }
+        }
+    }
+
     fn handle(&self, request: Request) -> Result<Value> {
         match request {
             Request::Discover => Ok(self.discovery.clone()),
@@ -162,8 +181,15 @@ impl Owner {
                 rich,
                 limit,
             } => {
-                let session = self.session.lock().unwrap();
-                let turns = session.replay(cursor).ok_or("Cursor beyond the journal")?;
+                self.settle_history();
+                // Clones pointers, not turns, so a slow reader blocks nobody.
+                let turns = self
+                    .history
+                    .lock()
+                    .unwrap()
+                    .get(cursor..)
+                    .ok_or("Cursor beyond the journal")?
+                    .to_vec();
                 let limit = if rich {
                     limit.unwrap_or(1).clamp(1, 32)
                 } else {
@@ -223,14 +249,19 @@ impl Owner {
                     })
                     .collect();
                 let prompt = serde_json::to_value(prompt)?;
-                session.submit_with(&text, |agent, id| {
+                let sent = session.submit_with(&text, |agent, id| {
                     let (reply, response) = agent.send(id, blocks)?;
                     Ok((
                         reply,
                         Some(json!({"prompt":prompt, "reply":response}).to_string()),
                     ))
-                })?;
-                Ok(json!({"cursor": session.replay(0).unwrap_or_default().len()}))
+                });
+                // A cancelled turn is an error here, yet it is recorded.
+                let mut history = self.history.lock().unwrap();
+                let recorded = history.len();
+                history.extend_from_slice(session.replay(recorded).unwrap_or_default());
+                sent?;
+                Ok(json!({"cursor": history.len()}))
             }
             Request::Events { turn_id, cursor } => {
                 Ok(self.interaction.snapshot(turn_id.as_deref(), cursor)?)
@@ -353,16 +384,23 @@ fn serve(directory: &Path, mode: ServeMode) -> Result<()> {
     })?;
     let owner = Arc::new(Owner {
         discovery: json!({"version":1, "rex":location, "acp_session_id":session.binding().1, "prompt_capabilities":session.agent().capabilities()}),
+        history: Mutex::new(session.replay(0).unwrap_or_default().to_vec()),
         session: Mutex::new(session),
         submission: Mutex::new(()),
         interaction,
     });
     let clients = Arc::new(AtomicUsize::new(0));
     for connection in listener.incoming() {
-        let stream = connection?;
+        let Ok(mut stream) = connection else {
+            // Usually no free file descriptor. That passes; ending the owner
+            // over it would end the agent and lose its running turn.
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
         if clients.load(Ordering::Relaxed) >= 16 {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            let _ = serde_json::to_writer(stream, &json!({"error":"Too many Rat clients"}));
+            let _ = serde_json::to_writer(&stream, &json!({"error":"Too many Rat clients"}));
+            linger(&mut stream);
             continue;
         }
         let permit = ClientPermit::new(&clients);
@@ -398,17 +436,37 @@ fn respond(mut stream: UnixStream, owner: &Owner) -> Result<()> {
         Ok(result) => json!({"result": result}),
         Err(error) => json!({"error": error.to_string()}),
     };
-    serde_json::to_writer(stream, &reply)?;
+    serde_json::to_writer(&stream, &reply)?;
+    linger(&mut stream);
     Ok(())
 }
 
+/// Reads what a client is still sending after its reply. Closing a socket with
+/// unread data resets it, so a client refused early would see a broken
+/// connection, which it must treat as "maybe sent", instead of the reason.
+fn linger(stream: &mut UnixStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + REFUSAL_LINGER;
+    let mut buffer = [0; 16 * 1024];
+    while let Some(time_left) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+    {
+        if stream.set_read_timeout(Some(time_left)).is_err()
+            || !matches!(stream.read(&mut buffer), Ok(count) if count > 0)
+        {
+            return;
+        }
+    }
+}
+
 fn read_request(stream: &mut UnixStream) -> Result<Request> {
-    let deadline = std::time::Instant::now() + REQUEST_DEADLINE;
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut request = Vec::new();
     let mut buffer = [0; 4096];
     loop {
         let time_left = deadline
-            .checked_duration_since(std::time::Instant::now())
+            .checked_duration_since(Instant::now())
             .filter(|duration| !duration.is_zero())
             .ok_or("Request timed out")?;
         stream.set_read_timeout(Some(time_left))?;

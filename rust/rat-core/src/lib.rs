@@ -7,6 +7,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    sync::Arc,
 };
 
 /// Backend contract for one connected ACP adapter. Restore must use only the supplied ID.
@@ -29,6 +30,8 @@ pub enum Failure {
     InvalidAttachment(&'static str),
     BindingMismatch,
     UnresolvedTurn,
+    /// The journal has no room for the prompt, so the agent never saw it.
+    PromptNotSaved,
     ResumeUnavailable,
     ResumeUnsupported,
     AgentFailed,
@@ -44,6 +47,9 @@ impl fmt::Display for Failure {
             Self::InvalidAttachment(message) => f.write_str(message),
             Self::BindingMismatch => f.write_str("Rex origin differs from the saved binding"),
             Self::UnresolvedTurn => f.write_str("Previous prompt outcome is unknown"),
+            Self::PromptNotSaved => {
+                f.write_str("The prompt could not be saved, so it was not sent")
+            }
             Self::ResumeUnavailable => f.write_str("The saved ACP session cannot be restored"),
             Self::ResumeUnsupported => {
                 f.write_str("The agent does not advertise ACP session/resume or session/load")
@@ -89,7 +95,7 @@ pub struct Session<A> {
     journal: File,
     origin: RexOrigin,
     acp_id: String,
-    turns: Vec<Turn>,
+    turns: Vec<Arc<Turn>>,
     unresolved: bool,
 }
 
@@ -198,11 +204,11 @@ impl<A: Acp> Session<A> {
                 .map(journal_text)
                 .transpose()?
                 .map(str::to_owned);
-            turns.push(Turn {
+            turns.push(Arc::new(Turn {
                 prompt: journal_text(prompt)?.to_owned(),
                 reply: journal_text(reply)?.to_owned(),
                 rich,
-            });
+            }));
         }
         agent.restore_exact(&acp_id)?;
         Ok(Self {
@@ -233,7 +239,7 @@ impl<A: Acp> Session<A> {
         (&self.origin, &self.acp_id)
     }
 
-    pub fn replay(&self, cursor: usize) -> Option<&[Turn]> {
+    pub fn replay(&self, cursor: usize) -> Option<&[Arc<Turn>]> {
         self.turns.get(cursor..)
     }
 
@@ -255,8 +261,16 @@ impl<A: Acp> Session<A> {
         if prompt.contains('\0') {
             return Err(Failure::InvalidField);
         }
+        let saved = self.journal.metadata()?.len();
         self.unresolved = true;
-        append(&mut self.journal, &[prompt])?;
+        if append(&mut self.journal, &[prompt]).is_err() {
+            // Nothing was sent. Part of a record would make the journal invalid
+            // and the whole chat impossible to reopen, so take it back out.
+            self.journal.set_len(saved)?;
+            self.journal.sync_data()?;
+            self.unresolved = false;
+            return Err(Failure::PromptNotSaved);
+        }
         let (reply, rich) = send(&mut self.agent, &self.acp_id)?;
         if reply.text.contains('\0') || rich.as_ref().is_some_and(|value| value.contains('\0')) {
             return Err(Failure::InvalidField);
@@ -269,11 +283,11 @@ impl<A: Acp> Session<A> {
         record.push(0);
         self.journal.write_all(&record)?;
         self.journal.sync_data()?;
-        self.turns.push(Turn {
+        self.turns.push(Arc::new(Turn {
             prompt: prompt.to_owned(),
             reply: reply.text,
             rich,
-        });
+        }));
         self.unresolved = false;
         if reply.cancelled {
             Err(Failure::Cancelled)

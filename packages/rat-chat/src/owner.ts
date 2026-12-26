@@ -231,8 +231,8 @@ export class OwnerClient {
     }
   }
 
-  public replay(cursor = 0): Promise<ReplayResult> {
-    return this.unwrap<ReplayResult>("replay", { cursor });
+  public replay(cursor = 0, options: { timeoutMs?: number } = {}): Promise<ReplayResult> {
+    return this.unwrap<ReplayResult>("replay", { cursor }, options);
   }
 
   public events(turnId?: string | null, cursor = 0): Promise<EventsResult> {

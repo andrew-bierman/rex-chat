@@ -5,6 +5,7 @@ import { toOwnerAttachments } from "./attachments";
 import { canPushSnapshot, parseRequestUrl } from "./http";
 import {
   DISCONNECTED_STATUS,
+  EARLY_HISTORY_TIMEOUT_MS,
   PRE_SEND_ERRORS,
   endDisconnectedTurn,
   promptTextError,
@@ -193,6 +194,8 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   let revision = 0;
   let submission: ChatStateSnapshot["submission"] = null;
   let replayNeeded = true;
+  let historyLoaded = false;
+  let earlyHistoryTurn: string | null = null;
   let disconnected = false;
   const controlsSent = new Set<string>();
   const listeners = new Set<() => void>();
@@ -217,6 +220,23 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
       revision,
       submission,
     };
+  }
+
+  async function loadHistory(options: { timeoutMs?: number } = {}): Promise<void> {
+    let more = true;
+    while (more) {
+      const replay = await owner.replay(historyCursor, options);
+      const turns = Array.isArray(replay.turns) ? replay.turns : [];
+      if (replay.cursor !== historyCursor + turns.length) {
+        throw new OwnerError("Invalid replay cursor from owner.", "protocol");
+      }
+      if (turns.length > 0) {
+        history = [...history, ...turns];
+      }
+      historyCursor = replay.cursor;
+      more = Boolean(replay.more);
+    }
+    historyLoaded = true;
   }
 
   let syncInFlight: Promise<void> | null = null;
@@ -252,20 +272,13 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           }
         }
         if (replayNeeded && pending === null && !(turn && turn.active)) {
-          let more = true;
-          while (more) {
-            const replay = await owner.replay(historyCursor);
-            const turns = Array.isArray(replay.turns) ? replay.turns : [];
-            if (replay.cursor !== historyCursor + turns.length) {
-              throw new OwnerError("Invalid replay cursor from owner.", "protocol");
-            }
-            if (turns.length > 0) {
-              history = [...history, ...turns];
-            }
-            historyCursor = replay.cursor;
-            more = Boolean(replay.more);
-          }
+          await loadHistory();
           replayNeeded = false;
+        } else if (turn?.active && !historyLoaded && earlyHistoryTurn !== turn.id) {
+          // Opened while a turn is running, which can take an hour. Show the
+          // earlier turns now; try once per turn, and never fail the sync.
+          earlyHistoryTurn = turn.id;
+          await loadHistory({ timeoutMs: EARLY_HISTORY_TIMEOUT_MS }).catch(() => {});
         }
       } catch (err) {
         if (err instanceof OwnerError && err.gone && !disconnected) {

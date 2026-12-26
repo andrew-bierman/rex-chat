@@ -17,6 +17,8 @@ export interface MockOwnerController {
   addHistory(turn: ReplayTurn): void;
   /** Makes permission and stop calls fail with this error until cleared. */
   setControlError(error: string | null): void;
+  /** Leaves replay calls unanswered, like an owner that is busy with a turn. */
+  setReplayHangs(hangs: boolean): void;
   resolveSubmit(result: { result?: { cursor: number }; error?: string }): void;
   close(): Promise<void>;
 }
@@ -77,6 +79,8 @@ export async function startMockOwner(
   const history: ReplayTurn[] = [];
   let currentTurn: TurnSnapshot | null = null;
   let controlError: string | null = null;
+  let replayHangs = false;
+  const hung = new Set<net.Socket>();
   let pendingSubmitResolve: ((res: { result?: { cursor: number }; error?: string }) => void) | null =
     null;
 
@@ -110,6 +114,10 @@ export async function startMockOwner(
       }
 
       if (req.op === "replay") {
+        if (replayHangs) {
+          hung.add(socket);
+          return;
+        }
         const cursor = typeof req.cursor === "number" ? req.cursor : 0;
         const turns = history.slice(cursor);
         socket.end(
@@ -170,6 +178,9 @@ export async function startMockOwner(
     setControlError(error) {
       controlError = error;
     },
+    setReplayHangs(hangs) {
+      replayHangs = hangs;
+    },
     resolveSubmit(res) {
       if (pendingSubmitResolve) {
         const fn = pendingSubmitResolve;
@@ -182,6 +193,7 @@ export async function startMockOwner(
         pendingSubmitResolve({ error: "ACP turn cancelled" });
         pendingSubmitResolve = null;
       }
+      for (const socket of hung) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(stateDir, { recursive: true, force: true });
     },
