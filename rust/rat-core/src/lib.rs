@@ -271,9 +271,15 @@ impl<A: Acp> Session<A> {
             self.unresolved = false;
             return Err(Failure::PromptNotSaved);
         }
-        let (reply, rich) = send(&mut self.agent, &self.acp_id)?;
-        if reply.text.contains('\0') || rich.as_ref().is_some_and(|value| value.contains('\0')) {
-            return Err(Failure::InvalidField);
+        let (mut reply, mut rich) = send(&mut self.agent, &self.acp_id)?;
+        // The agent already answered, so refusing its text would leave this
+        // prompt unresolved and the chat unable to take another turn or reopen.
+        // NUL delimits journal fields; show it as U+FFFD, as the wire adapter does.
+        if reply.text.contains('\0') {
+            reply.text = reply.text.replace('\0', "\u{fffd}");
+        }
+        if let Some(value) = rich.as_mut().filter(|value| value.contains('\0')) {
+            *value = value.replace('\0', "\u{fffd}");
         }
         let mut record = reply.text.as_bytes().to_vec();
         if let Some(value) = &rich {

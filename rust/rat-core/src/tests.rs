@@ -219,3 +219,31 @@ fn attach_restores_exact_session_id_and_writes_journal() {
     assert_eq!(calls.created, 0);
     assert_eq!(calls.restores, [ID, ID]);
 }
+
+#[test]
+fn nul_in_agent_reply_is_replaced_instead_of_wedging_the_session() {
+    let fixture = Fixture::new("nul-reply");
+    let path = fixture.journal();
+    let fake = Fake::default();
+    let mut owner = Session::create(&path, origin(), fake.clone()).unwrap();
+    owner
+        .submit_with("one", |_, _| {
+            Ok((
+                PromptReply {
+                    text: "a\0b".into(),
+                    cancelled: false,
+                },
+                Some("{\"x\":\"c\0d\"}".into()),
+            ))
+        })
+        .unwrap();
+    // The turn was recorded, so the next prompt is accepted.
+    owner.submit("two").unwrap();
+    drop(owner);
+
+    let reopened = Session::reopen(&path, origin(), fake).unwrap();
+    let history = reopened.replay(0).unwrap();
+    assert_eq!(history[0].reply, "a\u{fffd}b");
+    assert_eq!(history[0].rich.as_deref(), Some("{\"x\":\"c\u{fffd}d\"}"));
+    assert_eq!(history[1].reply, "reply to two");
+}
