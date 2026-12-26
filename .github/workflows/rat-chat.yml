@@ -9,16 +9,10 @@ on:
       - "init.lua"
       - "scripts/test-rex-pane.sh"
       - ".github/workflows/rat-chat.yml"
+  # No path filter: a merge is tagged only after this passed on that commit.
+  # version.yml starts it again on the tag, to upload the binary.
   push:
     branches: [main]
-    tags: ["v*"]
-    paths:
-      - "packages/rat-chat/**"
-      - "packages/rat-chat-web/**"
-      - "rex/**"
-      - "init.lua"
-      - "scripts/test-rex-pane.sh"
-      - ".github/workflows/rat-chat.yml"
   workflow_dispatch:
 
 permissions:

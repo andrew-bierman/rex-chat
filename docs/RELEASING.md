@@ -2,6 +2,15 @@
 
 This runbook covers standalone Rat for macOS with Rex-owned ACP conversations. See the [go-live roadmap](ROADMAP.md) for the launch queue and the [release preflight](RELEASE-PREFLIGHT.md) for bundle checks.
 
+## Publishing is automatic
+
+Nobody edits a version number. When a merge to `main` contains a fix or a feature, and the Cross-OS, E2E, Installer, Rat Chat and Swift workflows pass on that commit, [version.yml](../.github/workflows/version.yml) tags the next version. It then starts [release.yml](../.github/workflows/release.yml), which builds, signs, notarizes and publishes the GitHub release, and the Rat Chat workflow, which keeps the macOS `rat-chat` binary as a run artifact. The Homebrew tap picks up the new release within about an hour. `scripts/install.sh` does not: it installs the version pinned in it until someone verifies a newer archive and [advances the pin](#installer-release-checks).
+
+- A feature or a breaking change raises the minor number, and any other change that ships raises the patch. Merges with only docs, tests or CI commits release nothing. The commit subjects decide: see the [table](https://github.com/andrew-bierman/.github#versionyml).
+- The version in `packages/rat-chat/package.json` and `scripts/Info.plist` reads `0.0.0` on branches, and the real number in the tag.
+- To choose the next number yourself, raise `start` in [version.json](../.github/version.json) in a PR.
+- If a workflow fails on `main`, rerun it and then rerun the Version job, or merge a fix: the next tag covers both merges.
+
 ## Candidate and evidence
 
 | Gate | Evidence or next action |
