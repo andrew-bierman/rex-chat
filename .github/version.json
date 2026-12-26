@@ -1,0 +1,9 @@
+{
+  "kind": "package",
+  "start": "0.5.1",
+  "files": [
+    { "file": "packages/rat-chat/package.json", "match": "^  \"version\": \"([^\"]+)\",$" },
+    { "file": "scripts/Info.plist", "match": "<key>CFBundleShortVersionString</key><string>([^<]+)</string>" }
+  ],
+  "dispatch": [{ "workflow": "release.yml" }, { "workflow": "rat-chat.yml" }]
+}
