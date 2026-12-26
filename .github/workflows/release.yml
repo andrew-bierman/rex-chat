@@ -1,8 +1,8 @@
 name: Release
 
+# Publishes the GitHub release for a version tag. version.yml starts it on each new tag.
+# By hand: gh workflow run release.yml --ref vX.Y.Z. On a branch it builds and signs, and publishes nothing.
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -13,7 +13,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require a tag to match the version it holds
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(jq -r .version packages/rat-chat/package.json)
+          if [[ $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME holds version $version."
+            exit 1
+          fi
+
   release-macos:
+    needs: prepare
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -147,6 +164,7 @@ jobs:
           rm -f "$RUNNER_TEMP/rat-cert.p12" "$RUNNER_TEMP/rat-notary.p8"
 
   build-owner-linux:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -220,7 +238,7 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
           else
-            gh release create "$GITHUB_REF_NAME" \
+            gh release create "$GITHUB_REF_NAME" --verify-tag \
               --repo "$GITHUB_REPOSITORY" \
               "${assets[@]}" \
               --title "$GITHUB_REF_NAME" \

@@ -44,7 +44,7 @@ On compact viewports (`< 85` columns) and iOS Rex clients, floating chat panels 
 
 ## Install native macOS app (macOS 14+, Apple silicon)
 
-GitHub Releases publish signed and notarized `Rat.zip` archives (plus `rat-rex-owner` tarballs for macOS arm64 and Linux x86_64) through `v0.5.0`. You need Rex and an ACP agent on `PATH`.
+GitHub Releases publish signed and notarized `Rat.zip` archives (plus `rat-rex-owner` tarballs for macOS arm64 and Linux x86_64). You need Rex and an ACP agent on `PATH`.
 
 Install with Homebrew:
 
