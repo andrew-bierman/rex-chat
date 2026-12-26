@@ -429,6 +429,7 @@ def exercise(root, binary, real, mode):
                error="No matching active turn")
         assert "permission:live:selected" not in audit.read_text()
         assert client("select_permission", **selection, option_id="allow-fixture") == {"queued": True}
+        until(lambda: not client("events", cursor=0)["turn"]["active"])
         assert client("replay", cursor=2) == {
             "cursor": 3, "turns": [
                 {"prompt": "permission fixture", "reply": "before permission; after permission"},

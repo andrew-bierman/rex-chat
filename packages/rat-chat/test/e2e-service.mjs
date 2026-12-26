@@ -301,20 +301,28 @@ const scenarios = {
     const [big, live, asking] = await Promise.all([svc.create(), svc.create(), svc.create()]);
     // Ten turns of 900 KB: more than one 8 MiB owner reply can carry.
     for (let turn = 1; turn <= 10; turn += 1) await big.ask("BIG 900000", turn);
-    await live.send("PACE 40 150");
+    await live.ask("earlier", 1);
+    // More chunks than the owner queues, so a reader that starts late needs the whole reply.
+    await live.send("PACE 400 25");
     await asking.send("PERMISSION_APPROVE");
     await asking.offered();
-    await until("live turn", async () => liveText(await live.state()).includes("C2 "));
+    await until("live turn", async () => liveText(await live.state()).includes("C150 "));
     svc.proc.kill("SIGTERM");
     await until("service exit", () => exited(svc.proc));
 
     svc = await startService("restart");
     const at = (s) => session(svc.client, s.id);
+    const joined = await until("rejoined turn", async () => {
+      const s = await at(live).state();
+      return s.turn?.active && s;
+    });
+    assert.deepEqual(joined.history.map((t) => t.prompt), ["earlier"]);
+    assert.match(liveText(joined), /^C0 C1 [^]*C150 /);
     assert.equal((await at(big).settled(10)).history.every((t) => t.reply.length === 900_000), true);
     const asked = await at(asking).offered();
     assert.equal((await at(asking).answer(asked, "allow-once")).status, 202);
     assert.match((await at(asking).settled(1)).history[0].reply, /APPROVED_TOOL_OK/);
-    assert.match((await at(live).settled(1)).history[0].reply, /^C0 [^]*C39 $/);
+    assert.match((await at(live).settled(2)).history[1].reply, /^C0 [^]*C399 $/);
   },
 
   async "the browser paints a reply while it streams"({ browser }) {

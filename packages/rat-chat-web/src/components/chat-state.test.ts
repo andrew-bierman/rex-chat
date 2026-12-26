@@ -117,6 +117,24 @@ describe("permission & UI state gating", () => {
     ]);
   });
 
+  it("joins a thought that streams in several chunks and keeps separate thoughts apart", () => {
+    const thought = (text: string) =>
+      ({ kind: "rich_content", block: { source: "thought", content: { type: "text", text } } }) as const;
+    const view = extractLiveTurnView({
+      id: "t-3",
+      cursor: 5,
+      active: true,
+      events: [
+        thought("Let me "),
+        thought("check"),
+        { kind: "tool_call", tool_call_id: "tc-1", title: "Read", status: "completed" },
+        thought("Now "),
+        thought("answer"),
+      ],
+    });
+    expect(view.thoughts).toEqual(["Let me check", "Now answer"]);
+  });
+
   it("extracts thoughts, tools, and streaming assistant text from live turn events", () => {
     const view = extractLiveTurnView({
       id: "t-2",

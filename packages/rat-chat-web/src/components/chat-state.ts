@@ -117,14 +117,24 @@ export function extractLiveTurnView(turn: ActiveTurn): LiveTurnView {
   const richBlocks: RichEntry[] = [];
   const toolsMap = new Map<string, LiveToolItem>();
   let assistantText = "";
+  let inThought = false;
 
   for (const event of turn.events ?? []) {
+    const continuesThought = inThought;
+    inThought = false;
     if (event.kind === "assistant_text") {
       assistantText += event.text;
     } else if (event.kind === "rich_content") {
       const block = event.block;
       if (block.source === "thought" && block.content?.type === "text" && typeof block.content.text === "string") {
-        thoughts.push(block.content.text);
+        // Agents stream a thought a few characters at a time. Each run of
+        // chunks is one thought, not one paragraph per chunk.
+        if (continuesThought) {
+          thoughts[thoughts.length - 1] += block.content.text;
+        } else {
+          thoughts.push(block.content.text);
+        }
+        inThought = true;
       } else if (block.source === "assistant" && block.content?.type === "text" && typeof block.content.text === "string") {
         assistantText += block.content.text;
       } else if (block.source !== "user_echo") {
