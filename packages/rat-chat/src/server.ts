@@ -4,11 +4,13 @@ import { createAssetResolver } from "./assets";
 import { toOwnerAttachments } from "./attachments";
 import { canPushSnapshot, parseRequestUrl } from "./http";
 import {
+  ACTION_UNCONFIRMED_STATUS,
   DISCONNECTED_STATUS,
   EARLY_HISTORY_TIMEOUT_MS,
   PRE_SEND_ERRORS,
   endDisconnectedTurn,
   promptTextError,
+  settledStatus,
   undeliveredReason,
 } from "./session-controller";
 import {
@@ -267,10 +269,9 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           } else if (status === "Stopped" && nextTurn && pending === null) {
             // Another client moved the session on since that stop.
             status = nextTurn.active ? "Working…" : "Turn complete";
-          } else if (status === "Working…" && !nextTurn?.active) {
-            status = "Turn complete";
           }
         }
+        status = settledStatus(status, nextTurn);
         if (replayNeeded && pending === null && !(turn && turn.active)) {
           await loadHistory();
           replayNeeded = false;
@@ -622,13 +623,13 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
             status = "Permission response queued";
           } else {
             controlsSent.delete(controlKey);
-            status = "Action unconfirmed. Wait for the owner update.";
+            status = ACTION_UNCONFIRMED_STATUS;
           }
         } catch {
           // Retrying is safe: the owner drops a permission once it is answered
           // and refuses a second stop.
           controlsSent.delete(controlKey);
-          status = "Action unconfirmed. Wait for the owner update.";
+          status = ACTION_UNCONFIRMED_STATUS;
         }
         // Report the turn as the owner now sees it, without the answered offer.
         await syncFromOwner().catch(() => {});
@@ -679,13 +680,13 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
             status = "Stop requested";
           } else {
             controlsSent.delete(controlKey);
-            status = "Action unconfirmed. Wait for the owner update.";
+            status = ACTION_UNCONFIRMED_STATUS;
           }
         } catch {
           // Retrying is safe: the owner drops a permission once it is answered
           // and refuses a second stop.
           controlsSent.delete(controlKey);
-          status = "Action unconfirmed. Wait for the owner update.";
+          status = ACTION_UNCONFIRMED_STATUS;
         }
         // Report the turn as the owner now sees it, without the answered offer.
         await syncFromOwner().catch(() => {});

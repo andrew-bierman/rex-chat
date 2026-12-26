@@ -23,6 +23,7 @@ const MAX_EVENT_BYTES: usize = 64 * 1024;
 const MAX_RICH_EVENT: usize = 2 * 1024 * 1024;
 const MAX_RICH_TURN: usize = 4 * 1024 * 1024;
 const MAX_TEXT_TURN: usize = 1024 * 1024;
+const MAX_BLOCKS: usize = 2048;
 
 #[derive(Clone)]
 pub struct Interaction(Arc<Mutex<State>>);
@@ -435,12 +436,27 @@ impl Turn {
             return;
         }
 
-        let mut bytes = block.to_string().len();
+        // Agents stream text a few characters at a time, so a long answer has far
+        // more chunks than the block limit. Past it, chunks extend the last block.
+        let extends = budget.blocks >= MAX_BLOCKS
+            && plain_text(&block).is_some()
+            && self.blocks.last().is_some_and(|last| {
+                last["source"] == block["source"] && plain_text(last).is_some()
+            });
+        let mut bytes = if extends {
+            block["content"]["text"].to_string().len()
+        } else {
+            block.to_string().len()
+        };
         if !assistant_text && bytes > MAX_RICH_EVENT {
             block = json!({"source":block["source"], "notice":"Content exceeds Rat’s per-block display limit."});
             bytes = block.to_string().len();
         }
-        if budget.bytes + bytes > limit || budget.blocks >= 2048 {
+        // Text that cannot extend a block, such as an answer resuming after a tool
+        // call, still gets its own; the byte limit bounds those.
+        let too_many =
+            !assistant_text && budget.blocks >= MAX_BLOCKS && plain_text(&block).is_none();
+        if budget.bytes + bytes > limit || too_many {
             budget.limited = true;
             if assistant_text {
                 const NOTICE: &str = "\n\n[Additional answer text exceeds Rat’s turn limit.]";
@@ -465,6 +481,17 @@ impl Turn {
             }
         } else {
             self.event(json!({"kind":"rich_content", "block":block}));
+        }
+        if extends {
+            if let (Some(text), Some(Value::String(last))) = (
+                plain_text(&block),
+                self.blocks
+                    .last_mut()
+                    .and_then(|last| last.pointer_mut("/content/text")),
+            ) {
+                last.push_str(text);
+                return;
+            }
         }
         self.blocks.push(block);
     }
@@ -507,6 +534,15 @@ impl Turn {
     }
 }
 
+/// The text of a message chunk that carries nothing else, such as annotations.
+fn plain_text(block: &Value) -> Option<&str> {
+    let content = block["content"].as_object()?;
+    if block["source"] == "tool" || content.len() != 2 || content.get("type")? != "text" {
+        return None;
+    }
+    content.get("text")?.as_str()
+}
+
 fn cancel_permission(reply: PermissionResponder) -> agent_client_protocol::Result<()> {
     reply.respond(RequestPermissionResponse::new(
         RequestPermissionOutcome::Cancelled,
@@ -530,6 +566,38 @@ mod tests {
             turn.blocks.last().unwrap()["content"]["text"],
             "Final answer"
         );
+    }
+
+    #[test]
+    fn a_reply_streamed_in_many_small_chunks_is_kept_whole() {
+        let mut turn = Turn::new("test".into(), "session".into());
+        let mut expected = String::new();
+        for index in 0..5000 {
+            turn.message(format!("{index} ").into(), "thought");
+        }
+        for index in 0..5000 {
+            expected.push_str(&format!("{index} "));
+            turn.message(format!("{index} ").into(), "assistant");
+        }
+        let text_from = |source: &str| -> String {
+            turn.blocks
+                .iter()
+                .filter(|block| block["source"] == source)
+                .filter_map(|block| block["content"]["text"].as_str())
+                .collect()
+        };
+        assert_eq!(turn.reply, expected);
+        assert_eq!(text_from("assistant"), expected);
+        assert_eq!(text_from("thought"), expected);
+        assert!(!turn.rich_budget.limited && !turn.text_budget.limited);
+        // Chunks past the block limit extend the last block instead of adding one.
+        assert!(turn.blocks.len() <= 2 * MAX_BLOCKS + 1);
+
+        // Annotated text cannot be merged without losing its annotations.
+        turn.record(json!({"source":"assistant", "content":{
+            "type":"text", "text":"end", "annotations":{"priority":1.0},
+        }}));
+        assert!(turn.reply.ends_with("4999 end"));
     }
 
     #[test]
