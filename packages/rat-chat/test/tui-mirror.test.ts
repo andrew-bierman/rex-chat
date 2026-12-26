@@ -275,4 +275,42 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     const after = await polled;
     expect([after.pending, after.submission]).toEqual(["question", null]);
   });
+
+  test("a stop that arrives while a send is still being typed keeps it from being submitted", async () => {
+    const typed: string[] = [];
+    let pasted = () => {};
+    const bridge = await startMirrorBridgeServer({
+      transport: {
+        paste: (text) =>
+          new Promise((resolve) => {
+            pasted = () => {
+              typed.push(`paste:${text}`);
+              resolve();
+            };
+          }),
+        pressEnter: async () => void typed.push("enter"),
+        sendInterrupt: async () => void typed.push("interrupt"),
+        focusTarget: async () => {},
+        readTranscript: async () => ({ title: "T", agent: "agy", rawText: "❯ hi\nhello\n", busy: false }),
+      },
+      enterDelayMs: 5,
+    });
+    cleanups.push(() => bridge.stop(true));
+    const headers = { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1", "Content-Type": "application/json" };
+    const { revision } = (await (await fetch(`${bridge.origin}/api/state`, { headers })).json()) as ChatStateSnapshot;
+    await fetch(`${bridge.origin}/api/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "delete it all", revision }),
+    });
+    const stopping = fetch(`${bridge.origin}/api/stop`, { method: "POST", headers });
+    // `rex` is slow: the paste only lands after the stop was requested.
+    await new Promise((r) => setTimeout(r, 30));
+    pasted();
+    const stopped = (await (await stopping).json()) as ChatStateSnapshot;
+    await new Promise((r) => setTimeout(r, 30));
+    // The interrupt follows the paste, so it also clears the text it left behind.
+    expect(typed).toEqual(["paste:delete it all", "interrupt"]);
+    expect([stopped.pending, stopped.submission]).toEqual([null, "stopped"]);
+  });
 });

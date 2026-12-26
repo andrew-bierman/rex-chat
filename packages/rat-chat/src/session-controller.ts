@@ -65,6 +65,20 @@ export function endDisconnectedTurn(turn: TurnSnapshot | null): TurnSnapshot | n
   return { ...turn, active: false, stopping: false, permissions: [], error: "Owner disconnected" };
 }
 
+export const ACTION_UNCONFIRMED_STATUS = "Action unconfirmed. Wait for the owner update.";
+
+/** Statuses that describe a running turn and mean nothing once it has ended. */
+const RUNNING_STATUSES = new Set(["Working…", "Permission response queued", "Stop requested", ACTION_UNCONFIRMED_STATUS]);
+
+/**
+ * The status to show for this turn. A send reports its own outcome, but a turn
+ * another client started ends without one, so its last status must not stay.
+ */
+export function settledStatus(status: string, turn: TurnSnapshot | null): string {
+  if (turn?.active || !RUNNING_STATUSES.has(status)) return status;
+  return turn?.stop_reason === "cancelled" ? "Stopped" : "Turn complete";
+}
+
 export function buildOffers(turn: TurnSnapshot | null): OfferItem[] {
   if (!turn || !turn.active || turn.stopping) return [];
   const offers: OfferItem[] = [];
@@ -328,10 +342,9 @@ export class OwnerSessionController implements SessionController {
           } else if (this.status === "Stopped" && nextTurn && this.pending === null) {
             // Another client moved the session on since that stop.
             this.status = nextTurn.active ? "Working…" : "Turn complete";
-          } else if (this.status === "Working…" && !nextTurn?.active) {
-            this.status = "Turn complete";
           }
         }
+        this.status = settledStatus(this.status, nextTurn);
         if (beforeKey !== afterKey) {
           this.touch();
         }
@@ -502,13 +515,13 @@ export class OwnerSessionController implements SessionController {
         this.status = "Permission response queued";
       } else {
         this.controlsSent.delete(controlKey);
-        this.status = "Action unconfirmed. Wait for the owner update.";
+        this.status = ACTION_UNCONFIRMED_STATUS;
       }
     } catch {
       // Retrying is safe: the owner drops a permission once it is answered and
       // refuses a second stop.
       this.controlsSent.delete(controlKey);
-      this.status = "Action unconfirmed. Wait for the owner update.";
+      this.status = ACTION_UNCONFIRMED_STATUS;
     }
     // Report the turn as the owner now sees it, without the answered offer.
     await this.sync().catch(() => {});
@@ -550,13 +563,13 @@ export class OwnerSessionController implements SessionController {
         this.status = "Stop requested";
       } else {
         this.controlsSent.delete(controlKey);
-        this.status = "Action unconfirmed. Wait for the owner update.";
+        this.status = ACTION_UNCONFIRMED_STATUS;
       }
     } catch {
       // Retrying is safe: the owner drops a permission once it is answered and
       // refuses a second stop.
       this.controlsSent.delete(controlKey);
-      this.status = "Action unconfirmed. Wait for the owner update.";
+      this.status = ACTION_UNCONFIRMED_STATUS;
     }
     // Report the turn as the owner now sees it, without the answered offer.
     await this.sync().catch(() => {});
