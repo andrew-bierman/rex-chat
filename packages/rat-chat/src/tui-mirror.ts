@@ -290,11 +290,13 @@ export function trimTrailingBlanks(text: string): string {
 }
 
 export function stripAnsi(text: string): string {
-  // Strip CSI, OSC, and 2-byte ESC sequences
+  // A capture can end inside a sequence, so each string form also ends at the end of the text.
   return text
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-Z\\-_]/g, "");
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)/g, "") // OSC
+    .replace(/\x1b[PX^_][^\x1b]*(?:\x1b\\|$)/g, "") // DCS, SOS, PM, APC: payload is not text
+    .replace(/\x1b\[[0-?]*[ -/]*(?:[@-~]|$)/g, "") // CSI
+    .replace(/\x1b[ -/]+[0-~]?/g, "") // charset and other intermediate-byte sequences, e.g. ESC ( B
+    .replace(/\x1b[0-~]?/g, ""); // two-byte sequences such as ESC 7, ESC = and ESC c, or a lone ESC
 }
 
 const PROMPT_LINE_RE = /^(?:❯|›|>|You:|User:)\s+(.+)$/;
