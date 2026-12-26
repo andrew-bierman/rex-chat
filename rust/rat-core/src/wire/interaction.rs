@@ -42,6 +42,7 @@ struct Turn {
     error: Option<&'static str>,
     events: VecDeque<(usize, Value)>,
     event_bytes: usize,
+    evicted: Evicted,
     cursor: usize,
     reply: String,
     blocks: Vec<Value>,
@@ -57,6 +58,64 @@ struct Budget {
     bytes: usize,
     blocks: usize,
     limited: bool,
+}
+
+/// What remains of events that no longer fit in the queue. A streamed reply is
+/// one event per token, so a queue alone would hold only its last few lines.
+#[derive(Default)]
+struct Evicted {
+    text: String,
+    /// One `tool_call` event per call, with its latest title and status.
+    tools: Vec<Value>,
+    tool_bytes: usize,
+    /// Something was dropped that `events` cannot restore.
+    lost: bool,
+}
+
+impl Evicted {
+    fn add(&mut self, event: Value) {
+        match event["kind"].as_str() {
+            Some("assistant_text") => {
+                self.text
+                    .push_str(event["text"].as_str().unwrap_or_default());
+            }
+            Some("tool_call" | "tool_call_update") => self.add_tool(event),
+            _ => self.lost = true,
+        }
+    }
+
+    fn add_tool(&mut self, mut event: Value) {
+        let known = self
+            .tools
+            .iter()
+            .position(|tool| tool["tool_call_id"] == event["tool_call_id"]);
+        if let Some(index) = known {
+            let previous = self.tools.remove(index);
+            self.tool_bytes -= previous.to_string().len();
+            for field in ["title", "status"] {
+                if event[field].is_null() {
+                    event[field] = previous[field].clone();
+                }
+            }
+        }
+        event["kind"] = json!("tool_call");
+        let bytes = event.to_string().len();
+        if self.tool_bytes + bytes > MAX_EVENT_BYTES {
+            self.lost = true;
+            return;
+        }
+        self.tool_bytes += bytes;
+        self.tools.push(event);
+    }
+
+    /// Events that stand in for everything evicted so far.
+    fn events(&self) -> Vec<Value> {
+        let mut events = self.tools.clone();
+        if !self.text.is_empty() {
+            events.push(json!({"kind":"assistant_text", "text":self.text}));
+        }
+        events
+    }
 }
 
 struct Permission {
@@ -172,12 +231,20 @@ impl Interaction {
         }
         turn.prune_permissions();
         let base = turn.cursor - turn.events.len();
-        let events: Vec<_> = turn
-            .events
+        // A client behind the queue starts over from what the evicted events add up to.
+        let behind = cursor < base;
+        let restart = if behind {
+            turn.evicted.events()
+        } else {
+            Vec::new()
+        };
+        let queued = turn.events.iter().map(|(_, event)| event);
+        let events: Vec<_> = restart
             .iter()
-            .skip(cursor.saturating_sub(base))
-            .map(|(_, event)| event)
+            .chain(queued.skip(cursor.saturating_sub(base)))
             .collect();
+        // One that holds nothing yet has missed nothing, unless content was lost.
+        let dropped = behind && (cursor > 0 || turn.evicted.lost);
         let permissions: Vec<_> = turn.permissions.iter().map(|permission| {
             let request = &permission.request;
             json!({
@@ -187,8 +254,17 @@ impl Interaction {
         Ok(json!({"turn":{
             "id":turn.id, "active":turn.connection.is_some(), "stopping":turn.stopping,
             "stop_reason":turn.stop_reason, "error":turn.error,
-            "cursor":turn.cursor, "dropped":cursor < base, "events":events, "permissions":permissions,
+            "cursor":turn.cursor, "dropped":dropped, "events":events, "permissions":permissions,
         }}))
+    }
+
+    /// Whether the agent is working on a turn now.
+    pub fn is_active(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        state
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.connection.is_some())
     }
 
     pub fn select(
@@ -316,6 +392,7 @@ impl Turn {
             error: None,
             events: VecDeque::new(),
             event_bytes: 0,
+            evicted: Evicted::default(),
             cursor: 0,
             reply: String::new(),
             blocks: Vec::new(),
@@ -396,15 +473,19 @@ impl Turn {
         let bytes = event.to_string().len();
         self.cursor += 1;
         if bytes > MAX_RICH_EVENT + MAX_EVENT_BYTES {
-            self.events.clear();
+            for (_, event) in self.events.drain(..) {
+                self.evicted.add(event);
+            }
             self.event_bytes = 0;
+            self.evicted.lost = true;
             return;
         }
         while self.events.len() >= MAX_EVENTS
             || self.event_bytes + bytes > MAX_RICH_TURN + MAX_TEXT_TURN
         {
-            if let Some((size, _)) = self.events.pop_front() {
+            if let Some((size, event)) = self.events.pop_front() {
                 self.event_bytes -= size;
+                self.evicted.add(event);
             }
         }
         self.event_bytes += bytes;
@@ -448,6 +529,50 @@ mod tests {
         assert_eq!(
             turn.blocks.last().unwrap()["content"]["text"],
             "Final answer"
+        );
+    }
+
+    #[test]
+    fn evicted_events_fold_into_the_reply_and_the_latest_tool_state() {
+        let interaction = Interaction::default();
+        let mut turn = Turn::new("test".into(), "session".into());
+        turn.event(
+            json!({"kind":"tool_call", "tool_call_id":"a", "title":"Read", "status":"pending"}),
+        );
+        turn.event(json!({"kind":"tool_call_update", "tool_call_id":"a", "title":null, "status":"completed"}));
+        let mut expected = String::new();
+        for index in 0..MAX_EVENTS * 3 {
+            expected.push_str(&format!("{index} "));
+            turn.message(format!("{index} ").into(), "assistant");
+        }
+        let cursor = turn.cursor;
+        interaction.0.lock().unwrap().turn = Some(turn);
+
+        let page = interaction.snapshot(None, 0).unwrap();
+        let events = page["turn"]["events"].as_array().unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|event| event["text"].as_str())
+            .collect();
+        assert_eq!(text, expected);
+        assert_eq!(
+            events[0],
+            json!({"kind":"tool_call", "tool_call_id":"a", "title":"Read", "status":"completed"})
+        );
+        assert_eq!(page["turn"]["dropped"], false);
+        assert_eq!(page["turn"]["cursor"], cursor);
+
+        // Thoughts are not kept, so losing one is reported.
+        let mut state = interaction.0.lock().unwrap();
+        let turn = state.turn.as_mut().unwrap();
+        turn.message("hm".into(), "thought");
+        for _ in 0..MAX_EVENTS {
+            turn.message("x".into(), "assistant");
+        }
+        drop(state);
+        assert_eq!(
+            interaction.snapshot(None, 0).unwrap()["turn"]["dropped"],
+            true
         );
     }
 

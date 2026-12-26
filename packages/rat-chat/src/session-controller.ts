@@ -25,10 +25,17 @@ export const PRE_SEND_ERRORS = new Set([
   "Too many Rat clients",
   "Request timed out",
   "The agent stopped and its session could not be restored",
+  "The prompt could not be saved, so it was not sent",
 ]);
 
 /** Largest prompt text the owner accepts, in UTF-8 bytes. */
 export const MAX_PROMPT_BYTES = 64 * 1024;
+
+/**
+ * Limit for reading earlier turns while one is running. An owner started
+ * before an upgrade does not answer until that turn ends.
+ */
+export const EARLY_HISTORY_TIMEOUT_MS = 1_000;
 
 export const DISCONNECTED_STATUS = "Owner disconnected. Reopen the chat to resume.";
 
@@ -166,6 +173,8 @@ export class OwnerSessionController implements SessionController {
   private revision = 0;
   private submission: ChatStateSnapshot["submission"] = null;
   private replayNeeded = true;
+  private historyLoaded = false;
+  private earlyHistoryTurn: string | null = null;
   private lastActivityAt = new Date().toISOString();
   private activeFlag = true;
   private readonly controlsSent = new Set<string>();
@@ -271,6 +280,24 @@ export class OwnerSessionController implements SessionController {
     };
   }
 
+  private async loadHistory(options: { timeoutMs?: number } = {}): Promise<void> {
+    let more = true;
+    while (more) {
+      const replay = await this.owner.replay(this.historyCursor, options);
+      const turns = Array.isArray(replay.turns) ? replay.turns : [];
+      if (replay.cursor !== this.historyCursor + turns.length) {
+        throw new OwnerError("Invalid replay cursor from owner.", "protocol");
+      }
+      if (turns.length > 0) {
+        this.history = [...this.history, ...turns];
+        this.touch();
+      }
+      this.historyCursor = replay.cursor;
+      more = Boolean(replay.more);
+    }
+    this.historyLoaded = true;
+  }
+
   public async sync(): Promise<void> {
     if (this.syncInFlight) return this.syncInFlight;
     this.syncInFlight = (async () => {
@@ -289,8 +316,8 @@ export class OwnerSessionController implements SessionController {
         const previous = this.turn;
         const eventsRes = await this.owner.events(undefined, 0);
         const nextTurn = eventsRes.turn;
-        const beforeKey = previous ? `${previous.id}:${previous.active}:${previous.events?.length ?? 0}:${previous.permissions?.length ?? 0}` : "null";
-        const afterKey = nextTurn ? `${nextTurn.id}:${nextTurn.active}:${nextTurn.events?.length ?? 0}:${nextTurn.permissions?.length ?? 0}` : "null";
+        const beforeKey = previous ? `${previous.id}:${previous.active}:${previous.cursor}:${previous.permissions?.length ?? 0}` : "null";
+        const afterKey = nextTurn ? `${nextTurn.id}:${nextTurn.active}:${nextTurn.cursor}:${nextTurn.permissions?.length ?? 0}` : "null";
         this.turn = nextTurn;
         this.activeFlag = true;
 
@@ -310,21 +337,13 @@ export class OwnerSessionController implements SessionController {
         }
 
         if (this.replayNeeded && this.pending === null && !(this.turn && this.turn.active)) {
-          let more = true;
-          while (more) {
-            const replay = await this.owner.replay(this.historyCursor);
-            const turns = Array.isArray(replay.turns) ? replay.turns : [];
-            if (replay.cursor !== this.historyCursor + turns.length) {
-              throw new OwnerError("Invalid replay cursor from owner.", "protocol");
-            }
-            if (turns.length > 0) {
-              this.history = [...this.history, ...turns];
-              this.touch();
-            }
-            this.historyCursor = replay.cursor;
-            more = Boolean(replay.more);
-          }
+          await this.loadHistory();
           this.replayNeeded = false;
+        } else if (this.turn?.active && !this.historyLoaded && this.earlyHistoryTurn !== this.turn.id) {
+          // Opened while a turn is running, which can take an hour. Show the
+          // earlier turns now; try once per turn, and never fail the sync.
+          this.earlyHistoryTurn = this.turn.id;
+          await this.loadHistory({ timeoutMs: EARLY_HISTORY_TIMEOUT_MS }).catch(() => {});
         }
         this.emitHostChanges();
       } catch (err) {

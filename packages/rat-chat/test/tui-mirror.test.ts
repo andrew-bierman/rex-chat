@@ -3,6 +3,7 @@ import { parseCliArgs } from "../src/cli";
 import type { ChatStateSnapshot } from "../src/server";
 import {
   parseTerminalCaptureToHistory,
+  MIRROR_UNAVAILABLE_STATUS,
   startMirrorBridgeServer,
   stripAnsi,
   type MirrorTranscript,
@@ -217,5 +218,61 @@ describe("Live TUI Mirror (tui-mirror)", () => {
       headers: { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1" },
     });
     expect(ok.status).toBe(200);
+  });
+
+  async function mirror(readTranscript: MirrorTransport["readTranscript"]) {
+    const nothing = async () => {};
+    const bridge = await startMirrorBridgeServer({
+      transport: { paste: nothing, pressEnter: nothing, sendInterrupt: nothing, focusTarget: nothing, readTranscript },
+      enterDelayMs: 0,
+    });
+    cleanups.push(() => bridge.stop(true));
+    const headers = { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1", "Content-Type": "application/json" };
+    return {
+      state: async () => (await (await fetch(`${bridge.origin}/api/state`, { headers })).json()) as ChatStateSnapshot,
+      send: async (text: string, revision: number) =>
+        (await (
+          await fetch(`${bridge.origin}/api/send`, { method: "POST", headers, body: JSON.stringify({ text, revision }) })
+        ).json()) as ChatStateSnapshot,
+    };
+  }
+
+  test("says so when the mirrored pane can no longer be read, and recovers", async () => {
+    let transcript: MirrorTranscript | null = { title: "T", agent: "agy", rawText: "❯ hi\nhello\n", busy: true };
+    const { state } = await mirror(async () => transcript);
+    expect((await state()).turn?.active).toBe(true);
+    const live = transcript;
+    transcript = null;
+    const lost = await state();
+    expect([lost.status, lost.turn]).toEqual([MIRROR_UNAVAILABLE_STATUS, null]);
+    expect(lost.history).toHaveLength(1);
+    expect((await state()).revision).toBe(lost.revision);
+    transcript = live;
+    const back = await state();
+    expect([back.status, back.turn?.active]).toEqual(["Working in live TUI…", true]);
+  });
+
+  test("a capture that began before a send does not complete it", async () => {
+    let rawText = "❯ hi\nhello\n";
+    let gate: Promise<void> | null = null;
+    let reading = false;
+    const { state, send } = await mirror(async () => {
+      const captured = rawText;
+      reading = true;
+      await gate;
+      return { title: "T", agent: "agy", rawText: captured, busy: false };
+    });
+    const { revision } = await state();
+    let release = () => {};
+    gate = new Promise((resolve) => (release = resolve));
+    // The pane changes on its own, for example a clock, just before the send.
+    rawText = "❯ hi\nhello\n12:01\n";
+    reading = false;
+    const polled = state();
+    while (!reading) await new Promise((r) => setTimeout(r, 1));
+    expect((await send("question", revision)).pending).toBe("question");
+    release();
+    const after = await polled;
+    expect([after.pending, after.submission]).toEqual(["question", null]);
   });
 });

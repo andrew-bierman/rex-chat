@@ -12,6 +12,8 @@ import { stateSignature } from "./session-controller";
 const CSP_HEADER =
   "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'";
 
+export const MIRROR_UNAVAILABLE_STATUS = "Cannot read the TUI pane. It may be closed.";
+
 export interface MirrorTranscript {
   title: string;
   agent: string;
@@ -435,6 +437,9 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
   let turnActive = false;
   let localSentBaselineCapture = "";
   let lastRawText = "";
+  let unavailable = false;
+  // Counts sends, so a capture taken before one is not read as its outcome.
+  let sends = 0;
   const listeners = new Set<() => void>();
 
   function notifyListeners(): void {
@@ -476,16 +481,28 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
     if (syncInFlight) return syncInFlight;
     syncInFlight = (async () => {
       try {
+        const sendsBefore = sends;
         const transcript = await transport.readTranscript();
-        if (!transcript) return;
+        if (sends !== sendsBefore) return;
+        if (!transcript) {
+          if (!unavailable) {
+            unavailable = true;
+            turnActive = false;
+            status = MIRROR_UNAVAILABLE_STATUS;
+            revision += 1;
+          }
+          return;
+        }
         sessionLabel = `${transcript.agent}: ${transcript.title}`;
         const converted = parseTerminalCaptureToHistory(transcript.rawText);
         const busy = Boolean(transcript.busy);
         const changed =
+          unavailable ||
           transcript.rawText !== lastRawText ||
           converted.history.length !== history.length ||
           converted.history[converted.history.length - 1]?.reply !== history[history.length - 1]?.reply ||
           busy !== turnActive;
+        unavailable = false;
         lastRawText = transcript.rawText;
         history = converted.history;
         turnActive = busy;
@@ -501,6 +518,8 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
           status = busy ? "Working in live TUI…" : "Mirrored to live TUI";
         } else if (changed && pending === null) {
           status = busy ? "Working in live TUI…" : "Mirrored to live TUI";
+        } else if (status === MIRROR_UNAVAILABLE_STATUS) {
+          status = "Waiting for TUI reply…";
         }
         if (changed) {
           revision += 1;
@@ -685,6 +704,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
           return jsonResponse(400, { error: "Enter a message." });
         }
 
+        sends += 1;
         localSentBaselineCapture = lastRawText;
         pending = clean;
         turnActive = true;

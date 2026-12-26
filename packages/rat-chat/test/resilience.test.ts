@@ -164,6 +164,63 @@ describe("owner loss and limits", () => {
   });
 });
 
+describe("history while a turn runs", () => {
+  test.each(["bridge", "service"])("a %s opened mid-turn shows the earlier turns", async (kind) => {
+    const mock = await startMockOwner();
+    cleanups.push(() => mock.close());
+    mock.addHistory({ prompt: "earlier", reply: "answer" });
+    mock.setTurn(turnWithPermission());
+    let state: () => Promise<ChatStateSnapshot>;
+    if (kind === "bridge") {
+      const bridge = await startBridgeServer({ owner: new OwnerClient(mock.stateDir) });
+      cleanups.push(() => bridge.stop(true));
+      const headers = { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1" };
+      state = async () => (await (await fetch(`${bridge.origin}/api/state`, { headers })).json()) as ChatStateSnapshot;
+    } else {
+      const ctrl = new OwnerSessionController({
+        id: "s1",
+        owner: new OwnerClient(mock.stateDir),
+        hostLocation: { endpoint: "http://127.0.0.1:0", host_id: "host" },
+      });
+      cleanups.push(() => ctrl.dispose());
+      await ctrl.init();
+      state = async () => {
+        await ctrl.sync();
+        return ctrl.snapshot();
+      };
+    }
+    const during = await state();
+    expect(during.turn?.active).toBe(true);
+    expect(during.history.map((t) => t.prompt)).toEqual(["earlier"]);
+    await state();
+    expect(mock.calls.filter((c) => c.op === "replay")).toHaveLength(1);
+
+    // The running turn is added once, when it ends.
+    mock.addHistory({ prompt: "running", reply: "done" });
+    mock.setTurn({ ...turnWithPermission(), active: false, permissions: [], stop_reason: "end_turn" });
+    expect((await state()).history.map((t) => t.prompt)).toEqual(["earlier", "running"]);
+  });
+
+  test("an owner that cannot replay mid-turn delays the view only once", async () => {
+    const mock = await startMockOwner();
+    cleanups.push(() => mock.close());
+    mock.setTurn(turnWithPermission());
+    mock.setReplayHangs(true);
+    const ctrl = new OwnerSessionController({
+      id: "s1",
+      owner: new OwnerClient(mock.stateDir),
+      hostLocation: { endpoint: "http://127.0.0.1:0", host_id: "host" },
+    });
+    cleanups.push(() => ctrl.dispose());
+    await ctrl.init();
+    expect(ctrl.snapshot().offers).toHaveLength(1);
+    const started = Date.now();
+    await ctrl.sync();
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(mock.calls.filter((c) => c.op === "replay")).toHaveLength(1);
+  });
+});
+
 describe("rat-service hardening", () => {
   async function liveService(root: string, extra: Parameters<typeof startChatService>[0] = {}): Promise<ChatService> {
     fs.mkdirSync(path.join(root, "sessions"), { recursive: true });

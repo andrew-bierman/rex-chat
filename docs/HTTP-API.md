@@ -191,6 +191,8 @@ All per-session endpoints preserve the `ChatStateSnapshot` schema and optimistic
 
 A turn has no overall time limit. It ends as unconfirmed only when the agent sends nothing for 30 minutes (`RAT_TURN_IDLE_SECS` on the owner overrides this) while no permission request is waiting. An error the agent returns for a prompt is recorded in that turn's `reply` as `[The agent reported an error: …]`, and the session stays usable.
 
+`turn.events` always holds the whole reply so far. The owner queues the last 128 events; older reply text arrives as one `assistant_text` event and older tool calls as one `tool_call` each. `dropped` is `true` when older thoughts or other rich content could not be kept. `history` lists the earlier turns even while a turn is running.
+
 If the session's owner process exits, open streams receive a final state with the turn inactive and a `status` starting with "Owner disconnected". The stream stays open and recovers when the owner is resumed.
 
 Each item in `attachments` (at most 8) is one of:
