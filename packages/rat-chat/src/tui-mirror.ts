@@ -290,9 +290,9 @@ export function trimTrailingBlanks(text: string): string {
 }
 
 export function stripAnsi(text: string): string {
-  // Strip CSI, OSC, and 2-byte ESC sequences
+  // Strip string sequences (OSC, DCS, SOS, PM, APC) with their payload, then CSI and 2-byte ESC sequences
   return text
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b[@-Z\\-_]/g, "");
 }
