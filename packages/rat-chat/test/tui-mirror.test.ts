@@ -36,6 +36,21 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     ]);
   });
 
+  test("stripAnsi removes charset, DCS/APC, cursor-save, and truncated sequences without leaking their payload", () => {
+    // ncurses and tmux emit ESC ( B after every colour reset.
+    expect(stripAnsi("\x1b(Bhello\x1b(0lqk\x1b(B")).toBe("hellolqk");
+    // DCS, APC, PM and SOS strings run to ST; their payload is not text.
+    expect(stripAnsi("a\x1bPq#0;2;0;0;0\x1b\\b\x1b_Gf=24;AAAA\x1b\\c\x1b^pm\x1b\\d\x1bXsos\x1b\\e")).toBe("abcde");
+    // Two-byte Fp sequences: save/restore cursor and keypad modes.
+    expect(stripAnsi("\x1b7a\x1b8\x1b=\x1b>b")).toBe("ab");
+    // A capture can end inside a sequence.
+    expect(stripAnsi("ab\x1b[3")).toBe("ab");
+    expect(stripAnsi("ab\x1b]0;title")).toBe("ab");
+    expect(stripAnsi("ab\x1b")).toBe("ab");
+    // Existing behaviour stays.
+    expect(stripAnsi("\x1b[38:2::1:2:3mX\x1b[0m\x1b]8;;http://x\x1b\\link\x1b]8;;\x07")).toBe("Xlink");
+  });
+
   test("parseCliArgs parses mirror subcommand flags", () => {
     const parsed = parseCliArgs([
       "mirror",
