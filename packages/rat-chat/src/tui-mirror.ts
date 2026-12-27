@@ -438,8 +438,12 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
   let localSentBaselineCapture = "";
   let lastRawText = "";
   let unavailable = false;
-  // Counts sends, so a capture taken before one is not read as its outcome.
-  let sends = 0;
+  // Counts sends and stops, so a capture taken before one is not read as its outcome.
+  let inputs = 0;
+  let stops = 0;
+  // Typing a message takes several `rex` calls. They run one message at a time,
+  // and a stop waits for them, so that neither lands in the middle of another.
+  let typing: Promise<void> = Promise.resolve();
   const listeners = new Set<() => void>();
 
   function notifyListeners(): void {
@@ -481,9 +485,9 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
     if (syncInFlight) return syncInFlight;
     syncInFlight = (async () => {
       try {
-        const sendsBefore = sends;
+        const inputsBefore = inputs;
         const transcript = await transport.readTranscript();
-        if (sends !== sendsBefore) return;
+        if (inputs !== inputsBefore) return;
         if (!transcript) {
           if (!unavailable) {
             unavailable = true;
@@ -704,7 +708,8 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
           return jsonResponse(400, { error: "Enter a message." });
         }
 
-        sends += 1;
+        inputs += 1;
+        const stopsBefore = stops;
         localSentBaselineCapture = lastRawText;
         pending = clean;
         turnActive = true;
@@ -713,13 +718,23 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         revision += 1;
         notifyListeners();
 
-        void (async () => {
+        typing = typing.then(async () => {
           try {
-            await transport.paste(clean);
-            if (enterDelayMs > 0) {
+            if (stops === stopsBefore) await transport.paste(clean);
+            if (stops === stopsBefore && enterDelayMs > 0) {
               await new Promise((r) => setTimeout(r, enterDelayMs));
             }
-            await transport.pressEnter();
+            if (stops === stopsBefore) {
+              await transport.pressEnter();
+            } else {
+              // Never submitted. The stop clears what was pasted.
+              pending = null;
+              turnActive = false;
+              localSentBaselineCapture = "";
+              submission = "stopped";
+              status = "Stopped before sending";
+              revision += 1;
+            }
           } catch (err) {
             pending = null;
             turnActive = false;
@@ -729,7 +744,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
             revision += 1;
           }
           notifyListeners();
-        })();
+        });
 
         return jsonResponse(202, snapshot());
       }
@@ -738,7 +753,10 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         const auth = isApiAuthorized(req, url, false, true);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
         try {
+          stops += 1;
+          await typing;
           await transport.sendInterrupt();
+          inputs += 1;
           status = "Interrupt sent to live TUI";
           submission = "stopped";
           pending = null;
