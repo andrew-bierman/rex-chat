@@ -8,9 +8,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   first-launch:
-    runs-on: macos-15
+    if: github.event_name != 'pull_request'
+    runs-on: macos-26
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4

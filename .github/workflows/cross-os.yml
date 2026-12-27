@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -25,6 +29,11 @@ jobs:
 
       - name: Show selected toolchain
         run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/rat-core
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Rust format and lints
         run: |

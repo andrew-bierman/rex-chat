@@ -79,7 +79,10 @@ const harnesses: Record<string, () => Promise<Harness>> = {
     await ctrl.init();
     return {
       mock,
-      state: () => ctrl.snapshot(),
+      state: async () => {
+        await ctrl.sync();
+        return ctrl.snapshot();
+      },
       post: (action, body) => ctrl[action as "send" | "permission" | "stop"](body),
     };
   },
@@ -119,6 +122,23 @@ for (const [name, start] of Object.entries(harnesses)) {
       mock.setControlError(null);
       const retried = await post("permission", { ...offer, revision: failed.body.revision });
       expect([retried.status, retried.body.status]).toEqual([202, "Permission response queued"]);
+    });
+
+    test("a turn another client started does not keep its control status after it ends", async () => {
+      const { mock, state, post } = await start();
+      const offer = { turn_id: "turn-1", permission_id: 1, option_id: "ok" };
+      mock.setTurn(turnWithPermission());
+      const answered = await post("permission", { ...offer, revision: (await state()).revision });
+      expect(answered.body.status).toBe("Permission response queued");
+      mock.setTurn({ ...turnWithPermission(), active: false, permissions: [], stop_reason: "end_turn" });
+      expect((await state()).status).toBe("Turn complete");
+
+      mock.setTurn({ ...turnWithPermission(), id: "turn-2" });
+      const stopped = await post("stop", { turn_id: "turn-2", revision: (await state()).revision });
+      expect(stopped.body.status).toBe("Stop requested");
+      // The agent finished its answer before it saw the stop.
+      mock.setTurn({ ...turnWithPermission(), id: "turn-2", active: false, permissions: [], stop_reason: "end_turn" });
+      expect((await state()).status).toBe("Turn complete");
     });
   });
 }
