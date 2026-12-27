@@ -36,6 +36,14 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     ]);
   });
 
+  test("stripAnsi drops whole DCS/APC/PM/SOS strings, not just their introducer", () => {
+    expect(stripAnsi("a\x1bPq#0;2;0;0;0\x1b\\b")).toBe("ab");
+    expect(stripAnsi("a\x1b_Gf=100;AAAA\x1b\\b")).toBe("ab");
+    expect(stripAnsi("a\x1b^private\x1b\\b")).toBe("ab");
+    expect(stripAnsi("a\x1bXstring\x07b")).toBe("ab");
+    expect(stripAnsi("a\x1b]0;title\x1b\\b\x1b[31mc\x1b[0m")).toBe("abc");
+  });
+
   test("parseCliArgs parses mirror subcommand flags", () => {
     const parsed = parseCliArgs([
       "mirror",
