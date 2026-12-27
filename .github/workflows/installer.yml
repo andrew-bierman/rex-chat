@@ -15,7 +15,7 @@ concurrency:
 jobs:
   first-launch:
     if: github.event_name != 'pull_request'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
