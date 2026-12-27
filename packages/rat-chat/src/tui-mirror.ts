@@ -573,6 +573,8 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
     hostname: "127.0.0.1",
     port: options.port ?? 0,
     idleTimeout: 255,
+    // A chunked body has no Content-Length to check, so bound it where it is read.
+    maxRequestBodySize: 128 * 1024,
     development: false,
     error: () => jsonResponse(500, { error: "Internal error." }),
     async fetch(req) {

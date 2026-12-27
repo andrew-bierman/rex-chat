@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { OwnerClient, SUBMIT_TIMEOUT_MS, type TurnSnapshot } from "../src/owner";
+import { OwnerClient, RICH_REQUEST_LIMIT, SUBMIT_TIMEOUT_MS, type TurnSnapshot } from "../src/owner";
 import { startBridgeServer, type ChatStateSnapshot } from "../src/server";
 import { startChatService, type ChatService } from "../src/service";
 import { formatHostUrl, loadOrCreateServiceConfig, rotateServiceToken } from "../src/service-auth";
@@ -410,5 +410,62 @@ printf 'a\\303'; sleep 0.1; printf '\\251b'
     const started = performance.now();
     expect(sanitizeMirrorText(`${text} \n\t`)).toBe(text);
     expect(performance.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe("request bodies without a Content-Length", () => {
+  /** A chunked upload, which the Content-Length check cannot see. */
+  function chunked(totalBytes: number): ReadableStream<Uint8Array> {
+    const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
+    let sent = 0;
+    return new ReadableStream({
+      pull(controller) {
+        if (sent >= totalBytes) return controller.close();
+        sent += chunk.length;
+        controller.enqueue(chunk);
+      },
+    });
+  }
+  const oversize = RICH_REQUEST_LIMIT + 1024 * 1024;
+
+  async function upload(url: string, headers: Record<string, string>): Promise<number | "closed"> {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: chunked(oversize),
+        // @ts-expect-error Bun and Node need this to send a stream body.
+        duplex: "half",
+      });
+      return res.status;
+    } catch {
+      return "closed";
+    }
+  }
+
+  test("the bridge refuses an oversized chunked body and keeps serving", async () => {
+    const mock = await startMockOwner();
+    cleanups.push(() => mock.close());
+    const bridge = await startBridgeServer({ owner: new OwnerClient(mock.stateDir), activePollMs: 15, idlePollMs: 30 });
+    cleanups.push(() => bridge.stop(true));
+    const headers = { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1" };
+    const outcome = await upload(`${bridge.origin}/api/send`, headers);
+    expect(outcome === "closed" || outcome === 413).toBe(true);
+    expect((await fetch(`${bridge.origin}/api/state`, { headers })).status).toBe(200);
+  });
+
+  test("the service refuses an oversized chunked body and keeps serving", async () => {
+    const root = tempDir("svc-chunked");
+    fs.mkdirSync(path.join(root, "sessions"), { recursive: true });
+    const svc = await startChatService({
+      sessionsDir: path.join(root, "sessions"),
+      configPath: path.join(root, "service.json"),
+      presets: [{ id: "mock-acp", label: "Mock ACP", command: ["/usr/bin/true"] }],
+    });
+    cleanups.push(() => svc.stop(true));
+    const headers = { Authorization: `Bearer ${svc.token}` };
+    const outcome = await upload(`${svc.url}/v1/sessions`, headers);
+    expect(outcome === "closed" || outcome === 413).toBe(true);
+    expect((await fetch(`${svc.url}/v1/health`, { headers })).status).toBe(200);
   });
 });

@@ -148,6 +148,20 @@ enum Request {
     },
 }
 
+/// Recording a finished turn is one journal write. A longer wait means the
+/// session lock is held for something else, such as a new submit that is still
+/// restoring a stopped agent, and history already includes everything finished.
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Polls until a turn that has stopped being active has been recorded, or `limit`
+/// passes. `busy` says the session is locked; `active` says a turn is running.
+fn settle(busy: impl Fn() -> bool, active: impl Fn() -> bool, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while busy() && !active() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 struct Owner {
     discovery: Value,
     /// Held for as long as a turn runs.
@@ -163,14 +177,11 @@ impl Owner {
     /// client can see. A turn stops being active just before it is recorded, so
     /// a client that saw it end must not be told that nothing was added.
     fn settle_history(&self) {
-        loop {
-            match self.session.try_lock() {
-                Err(TryLockError::WouldBlock) if !self.interaction.is_active() => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                _ => return,
-            }
-        }
+        settle(
+            || matches!(self.session.try_lock(), Err(TryLockError::WouldBlock)),
+            || self.interaction.is_active(),
+            SETTLE_LIMIT,
+        );
     }
 
     fn handle(&self, request: Request) -> Result<Value> {
@@ -588,5 +599,37 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settling_gives_up_when_the_session_stays_locked_without_a_live_turn() {
+        let started = Instant::now();
+        settle(|| true, || false, Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn settling_returns_at_once_for_an_idle_session_or_a_live_turn() {
+        let started = Instant::now();
+        settle(|| false, || false, Duration::from_secs(5));
+        settle(|| true, || true, Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn settling_waits_for_the_recording_of_a_turn_that_just_ended() {
+        let remaining = std::sync::atomic::AtomicUsize::new(5);
+        settle(
+            || remaining.fetch_sub(1, Ordering::Relaxed) > 1,
+            || false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(remaining.load(Ordering::Relaxed), 0);
     }
 }
