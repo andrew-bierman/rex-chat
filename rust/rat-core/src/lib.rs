@@ -287,8 +287,20 @@ impl<A: Acp> Session<A> {
             record.extend_from_slice(value.as_bytes());
         }
         record.push(0);
-        self.journal.write_all(&record)?;
-        self.journal.sync_data()?;
+        // The prompt is durable, so the turn is now pending. A reply that is
+        // only partly written (disk full, quota) would leave an unterminated
+        // record, which makes the whole journal unreadable on reopen instead of
+        // merely unresolved. Cut it back to the pending prompt.
+        let pending_len = saved + prompt.len() as u64 + 1;
+        if let Err(error) = self
+            .journal
+            .write_all(&record)
+            .and_then(|()| self.journal.sync_data())
+        {
+            let _ = self.journal.set_len(pending_len);
+            let _ = self.journal.sync_data();
+            return Err(error.into());
+        }
         self.turns.push(Arc::new(Turn {
             prompt: prompt.to_owned(),
             reply: reply.text,

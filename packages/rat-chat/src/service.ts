@@ -721,6 +721,8 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     hostname: host,
     port: options.port ?? 0,
     idleTimeout: 255,
+    // A chunked body has no Content-Length to check, so bound it where it is read.
+    maxRequestBodySize: RICH_REQUEST_LIMIT,
     development: false,
     error: () => jsonResponse(500, { error: "Internal error." }),
     async fetch(req) {
