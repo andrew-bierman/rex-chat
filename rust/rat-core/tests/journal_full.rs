@@ -25,7 +25,8 @@ extern "C" {
     fn signal(signal: i32, handler: usize) -> usize;
 }
 
-fn limit_files_to(bytes: u64) {
+/// Caps file growth and returns the limit that applied before, for `restore_limit`.
+fn limit_files_to(bytes: u64) -> Rlimit {
     unsafe {
         // Exceeding the limit raises SIGXFSZ, which kills the process by default.
         signal(SIGXFSZ, SIG_IGN);
@@ -34,8 +35,22 @@ fn limit_files_to(bytes: u64) {
             maximum: 0,
         };
         assert_eq!(getrlimit(RLIMIT_FSIZE, &mut limit), 0);
+        let previous = Rlimit {
+            current: limit.current,
+            maximum: limit.maximum,
+        };
         limit.current = bytes;
         assert_eq!(setrlimit(RLIMIT_FSIZE, &limit), 0);
+        previous
+    }
+}
+
+/// The cap is process-wide, so it also applies to the test harness. Left in
+/// place, it makes the harness fail to write its results whenever stdout is a
+/// regular file that is already larger than the cap, such as `cargo test > log`.
+fn restore_limit(previous: Rlimit) {
+    unsafe {
+        assert_eq!(setrlimit(RLIMIT_FSIZE, &previous), 0);
     }
 }
 
@@ -76,11 +91,11 @@ fn a_partly_written_reply_leaves_a_pending_prompt_not_a_corrupt_journal() {
     owner.submit("one").unwrap();
     let before = fs::metadata(&path).unwrap().len();
     // Room for the next prompt and the first few bytes of its reply.
-    limit_files_to(before + "two\0".len() as u64 + 4);
+    let previous = limit_files_to(before + "two\0".len() as u64 + 4);
 
-    let error = owner
-        .submit("two")
-        .expect_err("the reply cannot be written");
+    let failed = owner.submit("two");
+    restore_limit(previous);
+    let error = failed.expect_err("the reply cannot be written");
     assert!(matches!(error, Failure::Storage(_)), "{error:?}");
     assert_eq!(
         fs::metadata(&path).unwrap().len(),
