@@ -69,7 +69,15 @@ export function resolveAuthToken(options?: AuthTokenOptions): string | null {
       const [rawKey, ...rest] = part.trim().split("=");
       if (rawKey === "rat_token" || rawKey === "rat-token") {
         const value = rest.join("=");
-        if (value) return decodeURIComponent(value);
+        if (!value) continue;
+        // Cookies are shared by every page on this host, whatever its port, so
+        // another local app can leave a value that is not valid percent-encoding.
+        // That must not stop the chat from loading; try the next source instead.
+        try {
+          return decodeURIComponent(value);
+        } catch {
+          continue;
+        }
       }
     }
   }

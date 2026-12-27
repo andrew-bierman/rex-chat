@@ -50,6 +50,17 @@ describe("auth token resolution and headers", () => {
     ).toBe("session-reloaded");
   });
 
+  it("ignores a cookie that is not valid percent-encoding instead of throwing", () => {
+    // Another local app on the same host can set this cookie, and decoding it throws.
+    const resolve = (cookie: string, sessionToken: string | null = null) =>
+      resolveAuthToken({ search: "", metaToken: null, cookie, sessionToken });
+    expect(() => resolve("rat_token=%E0%A4%A")).not.toThrow();
+    expect(resolve("rat_token=%")).toBeNull();
+    // A later well-formed cookie and the session fallback still work.
+    expect(resolve("rat_token=%; rat-token=good%20token")).toBe("good token");
+    expect(resolve("rat_token=%", "session-reloaded")).toBe("session-reloaded");
+  });
+
   it("builds X-Rat-Panel and X-Rat-Token headers and SSE URL", () => {
     expect(buildHeaders("tok-1", true)).toEqual({
       "X-Rat-Panel": "1",
