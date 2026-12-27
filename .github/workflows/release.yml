@@ -37,6 +37,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # This runner's rustup does not install the version in rust-toolchain.toml by itself.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
       - name: Run setup checks and build ACP bundle
         run: |
           ./scripts/test-setup.sh
