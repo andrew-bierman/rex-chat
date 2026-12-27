@@ -18,10 +18,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   bun-chat:
     name: Fixture & Unit Tests (Bun + PixelGUI)
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 

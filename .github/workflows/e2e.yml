@@ -5,8 +5,12 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   e2e:
+    if: github.event_name != 'pull_request' || matrix.os != 'macos-15'
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +47,7 @@ jobs:
 
   real-e2e:
     name: Real E2E (UI + Owner + ACP)
+    if: github.event_name != 'pull_request' || matrix.os != 'macos-15'
     strategy:
       fail-fast: false
       matrix:
