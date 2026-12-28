@@ -4,8 +4,50 @@ import {
   estimatePayloadBytes,
   imageDimensions,
   MAX_ATTACHMENTS,
+  MAX_IMAGE_DIMENSION,
+  MAX_IMAGE_FILE_BYTES,
+  MAX_TEXT_FILE_BYTES,
   MAX_TOTAL_ATTACHMENT_BYTES,
+  readImageAttachment,
+  readTextAttachment,
 } from "./attachments";
+
+function base64(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes));
+}
+
+function pngHeader(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x00, // width placeholder
+    0x00, 0x00, 0x00, 0x00, // height placeholder
+  ]);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(16, width, false);
+  view.setUint32(20, height, false);
+  return bytes;
+}
+
+function jpegSof(marker: number, width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array([
+    0xff, 0xd8,
+    0xff, marker, 0x00, 0x08, 0x08,
+    0x00, 0x00, // height placeholder
+    0x00, 0x00, // width placeholder
+    0x00, // final byte of the 8-byte SOF segment
+  ]);
+  const view = new DataView(bytes.buffer);
+  view.setUint16(7, height, false);
+  view.setUint16(9, width, false);
+  return bytes;
+}
+
+function fileFromBytes(bytes: Uint8Array, name: string, type: string): File {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new File([copy.buffer], name, { type });
+}
 
 describe("attachment limits and image validation", () => {
   it("enforces at most 8 attachments", () => {
@@ -50,5 +92,76 @@ describe("attachment limits and image validation", () => {
     const b64 = btoa(String.fromCharCode(...bytes));
     expect(imageDimensions(b64, "image/png")).toEqual([32, 16]);
     expect(imageDimensions("not-base64!!!", "image/png")).toBeNull();
+  });
+
+  it("parses valid JPEG SOF0 and SOF2 dimensions", () => {
+    expect(imageDimensions(base64(jpegSof(0xc0, 32, 16)), "image/jpeg")).toEqual([32, 16]);
+    expect(imageDimensions(base64(jpegSof(0xc2, 640, 480)), "image/jpeg")).toEqual([640, 480]);
+  });
+
+  it("rejects malformed or truncated JPEG data and mismatched MIME types", () => {
+    const valid = jpegSof(0xc0, 32, 16);
+    const truncated = valid.slice(0, 9);
+    expect(imageDimensions(base64(truncated), "image/jpeg")).toBeNull();
+    expect(imageDimensions(base64(new Uint8Array([0xff, 0xd8])), "image/jpeg")).toBeNull();
+    expect(imageDimensions(base64(valid), "image/png")).toBeNull();
+    expect(imageDimensions(base64(pngHeader(32, 16)), "image/jpeg")).toBeNull();
+  });
+
+  it("rejects text attachments with wrong extension, oversized content, or invalid UTF-8", async () => {
+    await expect(
+      readTextAttachment(fileFromBytes(new Uint8Array([0x68, 0x69]), "notes.pdf", "text/plain")),
+    ).rejects.toThrow("UTF-8 text file");
+
+    const oversized = new Uint8Array(MAX_TEXT_FILE_BYTES + 1).fill(0x61);
+    await expect(
+      readTextAttachment(fileFromBytes(oversized, "big.txt", "text/plain")),
+    ).rejects.toThrow("up to 64 KiB");
+
+    await expect(
+      readTextAttachment(fileFromBytes(new Uint8Array([0xff, 0xfe]), "invalid.txt", "text/plain")),
+    ).rejects.toThrow();
+  });
+
+  it("accepts a small valid UTF-8 text file and a file exactly at the size limit", async () => {
+    const small = await readTextAttachment(
+      fileFromBytes(new TextEncoder().encode("héllo\n"), "notes.md", "text/markdown"),
+    );
+    expect(small.payload).toEqual({ type: "text", name: "notes.md", text: "héllo\n" });
+    expect(small.sizeBytes).toBe(7);
+    expect(small.label).toBe("Embed: notes.md");
+
+    const atLimit = new Uint8Array(MAX_TEXT_FILE_BYTES).fill(0x61);
+    const exact = await readTextAttachment(
+      fileFromBytes(atLimit, "limit.txt", "text/plain"),
+    );
+    expect(exact.sizeBytes).toBe(MAX_TEXT_FILE_BYTES);
+  });
+
+  it("rejects image attachments with wrong MIME, oversized files, malformed data, or dimensions above 4096px", async () => {
+    await expect(
+      readImageAttachment(fileFromBytes(pngHeader(32, 16), "image.png", "image/gif")),
+    ).rejects.toThrow("PNG or JPEG");
+
+    const oversized = new Uint8Array(MAX_IMAGE_FILE_BYTES + 1);
+    await expect(
+      readImageAttachment(fileFromBytes(oversized, "big.png", "image/png")),
+    ).rejects.toThrow("up to 1 MiB");
+
+    await expect(
+      readImageAttachment(fileFromBytes(new Uint8Array([1, 2, 3]), "bad.png", "image/png")),
+    ).rejects.toThrow("4,096 pixels");
+
+    await expect(
+      readImageAttachment(
+        fileFromBytes(pngHeader(MAX_IMAGE_DIMENSION + 1, 16), "wide.png", "image/png"),
+      ),
+    ).rejects.toThrow("4,096 pixels");
+
+    await expect(
+      readImageAttachment(
+        fileFromBytes(pngHeader(16, MAX_IMAGE_DIMENSION + 1), "tall.png", "image/png"),
+      ),
+    ).rejects.toThrow("4,096 pixels");
   });
 });
