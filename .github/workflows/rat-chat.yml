@@ -23,6 +23,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  bun-chat-pr:
+    name: Rat Chat Unit Tests (Linux)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build and test rat-chat-web
+        working-directory: packages/rat-chat-web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          bun test
+
+      - name: Typecheck, compile, and test rat-chat
+        working-directory: packages/rat-chat
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun run build
+          bun test
+
   bun-chat:
     name: Fixture & Unit Tests (Bun + PixelGUI)
     if: github.event_name != 'pull_request'

@@ -57,7 +57,13 @@ function readServiceConfig(resolved: string): ServiceConfig | null {
   }
   const hostId = parsed?.host_id;
   const token = parsed?.token;
-  if (typeof hostId !== "string" || typeof token !== "string" || token.length < 16) {
+  if (
+    typeof hostId !== "string" ||
+    hostId.trim().length === 0 ||
+    typeof token !== "string" ||
+    token.trim().length < 16 ||
+    token !== token.trim()
+  ) {
     throw new Error(
       `${resolved} is not a valid rat-service config. Fix it, or delete it to create a new host identity.`,
     );
