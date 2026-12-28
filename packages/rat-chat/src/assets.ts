@@ -54,10 +54,16 @@ export function createAssetResolver(webDistDir?: string): (requestPath: string) 
     ? path.resolve(webDistDir)
     : path.resolve(import.meta.dir, "../../rat-chat-web/dist");
   const diskExists = !hasGenerated && fs.existsSync(distRoot) && fs.statSync(distRoot).isDirectory();
+  const realDistRoot = diskExists ? fs.realpathSync(distRoot) : distRoot;
 
   return (requestPath: string): ResolvedAsset | null => {
     const cleanPath = requestPath === "/" ? "/index.html" : requestPath;
-    if (!cleanPath.startsWith("/") || cleanPath.includes("..") || cleanPath.includes("\0")) {
+    if (
+      !cleanPath.startsWith("/") ||
+      cleanPath.includes("..") ||
+      cleanPath.includes("\\") ||
+      cleanPath.includes("\0")
+    ) {
       return null;
     }
 
@@ -68,17 +74,21 @@ export function createAssetResolver(webDistDir?: string): (requestPath: string) 
 
     if (diskExists) {
       const rel = cleanPath.slice(1);
-      const fullPath = path.resolve(distRoot, rel);
-      if (
-        fullPath.startsWith(distRoot + path.sep) &&
-        fs.existsSync(fullPath) &&
-        fs.statSync(fullPath).isFile()
-      ) {
-        const bytes = fs.readFileSync(fullPath);
-        return {
-          mime: mimeForPath(fullPath),
-          body: new Uint8Array(bytes),
-        };
+      const fullPath = path.resolve(realDistRoot, rel);
+      if (fullPath.startsWith(realDistRoot + path.sep) && fs.existsSync(fullPath)) {
+        let realPath: string;
+        try {
+          realPath = fs.realpathSync(fullPath);
+        } catch {
+          return null;
+        }
+        if (realPath.startsWith(realDistRoot + path.sep) && fs.statSync(realPath).isFile()) {
+          const bytes = fs.readFileSync(realPath);
+          return {
+            mime: mimeForPath(realPath),
+            body: new Uint8Array(bytes),
+          };
+        }
       }
       return null;
     }
