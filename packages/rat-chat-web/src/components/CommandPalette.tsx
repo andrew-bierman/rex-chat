@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 import {
+  hasCommandModifier,
   isPaletteTypingKey,
   paletteLayout,
   readPaletteMedia,
@@ -124,13 +125,16 @@ export function CommandPalette({
           label="Rex Chat Commands"
           onKeyDown={(event) => {
             if (
-              event.target !== inputRef.current &&
-              isPaletteTypingKey(event)
+              event.target === inputRef.current ||
+              hasCommandModifier(event)
             ) {
-              // Keep the character out of the single-key transcript shortcuts.
-              event.stopPropagation();
-              inputRef.current?.focus();
+              return;
             }
+            // The list is not an editable target, so a plain key would also
+            // reach the window-level transcript shortcuts (e, t, w, ?, End).
+            // cmdk still sees the key: it handles it after this callback.
+            event.stopPropagation();
+            if (isPaletteTypingKey(event)) inputRef.current?.focus();
           }}
           ref={commandRef}
         >

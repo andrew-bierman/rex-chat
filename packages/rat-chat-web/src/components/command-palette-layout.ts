@@ -45,17 +45,26 @@ export function readPaletteMedia(
   };
 }
 
-/**
- * True for keys that type a character. When the filter input is not focused on
- * open, these move focus to it so a physical keyboard can still type to filter.
- */
-export function isPaletteTypingKey(event: {
+interface KeyPress {
   key: string;
   metaKey: boolean;
   ctrlKey: boolean;
   altKey: boolean;
-}): boolean {
-  return (
-    event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey
-  );
+}
+
+/**
+ * True when Cmd, Ctrl or Alt is held. These chords (Cmd/Ctrl+K,
+ * Cmd/Ctrl+Shift+P) keep reaching the window-level handlers, as they do from
+ * the filter input. Shift alone only changes the character typed.
+ */
+export function hasCommandModifier(event: Omit<KeyPress, "key">): boolean {
+  return event.metaKey || event.ctrlKey || event.altKey;
+}
+
+/**
+ * True for keys that type a character. When the filter input is not focused on
+ * open, these move focus to it so a physical keyboard can still type to filter.
+ */
+export function isPaletteTypingKey(event: KeyPress): boolean {
+  return event.key.length === 1 && !hasCommandModifier(event);
 }

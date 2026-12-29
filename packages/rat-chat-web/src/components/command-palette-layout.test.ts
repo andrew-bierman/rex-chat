@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   COARSE_POINTER_QUERY,
+  hasCommandModifier,
   isPaletteTypingKey,
   NARROW_QUERY,
   paletteLayout,
@@ -59,17 +60,46 @@ describe("readPaletteMedia", () => {
   test("falls back to the desktop layout when matchMedia is missing", () => {
     expect(paletteLayout(readPaletteMedia({}))).toEqual(DESKTOP);
   });
+
+  test("reads the global window when no host is passed", () => {
+    const globals = globalThis as { window?: unknown };
+    const hadWindow = "window" in globals;
+    const original = globals.window;
+    try {
+      globals.window = hostMatching(COARSE_POINTER_QUERY, NARROW_QUERY);
+      expect(readPaletteMedia()).toEqual({ coarsePointer: true, narrow: true });
+      globals.window = undefined;
+      expect(paletteLayout(readPaletteMedia())).toEqual(DESKTOP);
+    } finally {
+      if (hadWindow) globals.window = original;
+      else delete globals.window;
+    }
+  });
+});
+
+const press = (key: string, modifiers = {}) => ({
+  key,
+  metaKey: false,
+  ctrlKey: false,
+  altKey: false,
+  ...modifiers,
+});
+
+describe("hasCommandModifier", () => {
+  test("is false for plain keys, which the focused list keeps to itself", () => {
+    expect(hasCommandModifier(press("e"))).toBe(false);
+    expect(hasCommandModifier(press("End"))).toBe(false);
+    expect(hasCommandModifier(press("ArrowDown"))).toBe(false);
+  });
+
+  test("is true for chords, which still reach the window shortcuts", () => {
+    expect(hasCommandModifier(press("k", { metaKey: true }))).toBe(true);
+    expect(hasCommandModifier(press("p", { ctrlKey: true }))).toBe(true);
+    expect(hasCommandModifier(press("ArrowUp", { altKey: true }))).toBe(true);
+  });
 });
 
 describe("isPaletteTypingKey", () => {
-  const press = (key: string, modifiers = {}) => ({
-    key,
-    metaKey: false,
-    ctrlKey: false,
-    altKey: false,
-    ...modifiers,
-  });
-
   test("accepts printable characters", () => {
     expect(isPaletteTypingKey(press("e"))).toBe(true);
     expect(isPaletteTypingKey(press("?"))).toBe(true);
