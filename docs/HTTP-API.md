@@ -199,8 +199,8 @@ Each item in `attachments` (at most 8) is one of:
 
 | Shape | Meaning |
 | --- | --- |
-| `{ "type": "reference", "path": "/abs/or/~/path.md" }` | A file on the service host, sent to the agent as a link. The path must name an existing file. |
+| `{ "type": "reference", "path": "src/main.ts" }` | A file on the service host, sent to the agent as a link. `path` is an absolute path, a `~/` path, a `file://` URI, or a path relative to the session's working directory. It must name an existing file. |
 | `{ "type": "text", "name": "notes.md", "text": "..." }` | Text embedded in the prompt. |
 | `{ "type": "image", "mimeType": "image/png", "data": "<base64>" }` | A PNG or JPEG image. |
 
-The service converts these to the owner's `resource_link`, `resource` and `image` forms, which are also accepted as-is. An item it cannot convert (unknown `type`, missing file, relative path) is a `400` and nothing is sent to the agent.
+The service converts these to the owner's `resource_link`, `resource` and `image` forms, which are also accepted as-is. An item it cannot convert (unknown `type`, missing file, or a relative path when the working directory is unknown) is a `400` and nothing is sent to the agent.
