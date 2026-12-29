@@ -10,6 +10,7 @@ import {
   SquareIcon,
   SunMoonIcon,
   TerminalIcon,
+  WrapTextIcon,
   WrenchIcon,
 } from "lucide-react";
 import { useEffect } from "react";
@@ -20,9 +21,11 @@ export interface CommandPaletteProps {
   canStop: boolean;
   hasTurns: boolean;
   toolsExpanded: boolean;
+  codeWordWrap: boolean;
   themeLabel: string;
   onOpenSearch: () => void;
   onToggleToolsExpanded: () => void;
+  onToggleCodeWordWrap: () => void;
   onNextToolTurn: () => void;
   onExportMarkdown: () => void;
   onCopyTranscript: () => void;
@@ -40,9 +43,11 @@ export function CommandPalette({
   canStop,
   hasTurns,
   toolsExpanded,
+  codeWordWrap,
   themeLabel,
   onOpenSearch,
   onToggleToolsExpanded,
+  onToggleCodeWordWrap,
   onNextToolTurn,
   onExportMarkdown,
   onCopyTranscript,
@@ -171,6 +176,16 @@ export function CommandPalette({
                   shortcut="Esc"
                 />
               )}
+              <PaletteItem
+                icon={<WrapTextIcon className="size-3.5" />}
+                label={
+                  codeWordWrap
+                    ? "Disable code block word wrap"
+                    : "Enable code block word wrap"
+                }
+                onSelect={() => run(onToggleCodeWordWrap)}
+                shortcut="w"
+              />
               <PaletteItem
                 icon={<TerminalIcon className="size-3.5" />}
                 label="Focus original terminal"

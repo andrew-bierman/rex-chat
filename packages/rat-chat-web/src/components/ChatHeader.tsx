@@ -1,6 +1,7 @@
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { formatTokenCount } from "./turn-metrics";
 import {
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
@@ -31,6 +32,8 @@ export interface ChatHeaderProps {
   shortcutsOpen: boolean;
   hasTurns: boolean;
   toolsExpanded: boolean;
+  sessionTokens?: number;
+  sessionTokenTitle?: string;
   mode: ThemeMode;
   onToggleSearch: () => void;
   onTogglePalette: () => void;
@@ -56,6 +59,8 @@ export function ChatHeader({
   shortcutsOpen,
   hasTurns,
   toolsExpanded,
+  sessionTokens,
+  sessionTokenTitle,
   mode,
   onToggleSearch,
   onTogglePalette,
@@ -111,6 +116,15 @@ export function ChatHeader({
       </div>
 
       <div className="flex items-center gap-1 sm:gap-1.5">
+        {sessionTokens !== undefined && sessionTokens > 0 && (
+          <Badge
+            className="hidden md:inline-flex rounded-full px-2 py-0.5 font-mono text-[10px] font-normal text-muted-foreground"
+            title={sessionTokenTitle || "Estimated session tokens"}
+            variant="outline"
+          >
+            {formatTokenCount(sessionTokens)}
+          </Badge>
+        )}
         <Badge
           aria-live="polite"
           className="max-w-[115px] sm:max-w-[240px] truncate rounded-full px-2 sm:px-2.5 py-0.5 text-[11px] font-normal"
