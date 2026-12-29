@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import { createAssetResolver } from "./assets";
 import { toOwnerAttachments } from "./attachments";
-import { canPushSnapshot, parseRequestUrl } from "./http";
+import { canPushSnapshot, parseRequestUrl, readJsonBody } from "./http";
 import {
   ACTION_UNCONFIRMED_STATUS,
   DISCONNECTED_STATUS,
@@ -322,25 +322,6 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
       return { ok: false, status: 403, error: "Missing X-Rat-Panel header." };
     }
     return { ok: true };
-  }
-
-  async function readJsonBody(req: Request, maxBytes: number): Promise<Record<string, unknown>> {
-    const contentLength = req.headers.get("content-length");
-    if (contentLength !== null) {
-      const parsedLen = Number(contentLength);
-      if (!Number.isFinite(parsedLen) || parsedLen < 0 || parsedLen > maxBytes) {
-        throw new Error("Request body exceeds size limit.");
-      }
-    }
-    const buf = await req.arrayBuffer();
-    if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
-      throw new Error("Invalid request body size.");
-    }
-    const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Expected JSON object.");
-    }
-    return parsed as Record<string, unknown>;
   }
 
   const server = Bun.serve({

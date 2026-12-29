@@ -58,6 +58,14 @@ interface ParsedArgs {
   agentArgs: string[];
 }
 
+function optionValue(argv: string[], index: number, message: string): string {
+  const value = argv[index];
+  if (value === undefined || value.trim() === "" || value.startsWith("--")) {
+    throw new Error(message);
+  }
+  return value;
+}
+
 export function parseCliArgs(argv: string[]): ParsedArgs {
   // Split at "--" first: everything after it belongs to the agent command, so
   // an agent's own -h/-v/--help/--version must not be read as rat-chat's.
@@ -96,38 +104,30 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   for (let i = 1; i < mainArgs.length; i += 1) {
     const arg = mainArgs[i];
     if (arg === "--owner") {
-      if (i + 1 >= mainArgs.length) throw new Error("--owner requires a binary path.");
-      ownerBin = mainArgs[++i];
+      ownerBin = optionValue(mainArgs, ++i, "--owner requires a binary path.");
     } else if (arg === "--session-id") {
-      if (i + 1 >= mainArgs.length) throw new Error("--session-id requires a session ID.");
-      sessionId = mainArgs[++i];
+      sessionId = optionValue(mainArgs, ++i, "--session-id requires a session ID.");
     } else if (arg === "--origin-block") {
-      if (i + 1 >= mainArgs.length) throw new Error("--origin-block requires a block ID.");
-      originBlock = mainArgs[++i];
+      originBlock = optionValue(mainArgs, ++i, "--origin-block requires a block ID.");
     } else if (arg === "--session") {
-      if (i + 1 >= mainArgs.length) throw new Error("--session requires a Rex session ID.");
-      rexSession = mainArgs[++i];
+      rexSession = optionValue(mainArgs, ++i, "--session requires a Rex session ID.");
     } else if (arg === "--block") {
-      if (i + 1 >= mainArgs.length) throw new Error("--block requires a Rex block ID.");
-      rexBlock = mainArgs[++i];
+      rexBlock = optionValue(mainArgs, ++i, "--block requires a Rex block ID.");
     } else if (arg === "--agent") {
-      if (i + 1 >= mainArgs.length) throw new Error("--agent requires an agent name.");
-      agentName = mainArgs[++i];
+      agentName = optionValue(mainArgs, ++i, "--agent requires an agent name.");
     } else if (arg === "--cwd") {
-      if (i + 1 >= mainArgs.length) throw new Error("--cwd requires a directory path.");
-      cwd = mainArgs[++i];
+      cwd = optionValue(mainArgs, ++i, "--cwd requires a directory path.");
     } else if (arg === "--serve-only") {
       serveOnly = true;
     } else if (arg === "--transparent") {
       transparent = true;
     } else if (arg === "--theme") {
-      if (i + 1 >= mainArgs.length) throw new Error("--theme requires a theme name.");
-      theme = mainArgs[++i];
+      theme = optionValue(mainArgs, ++i, "--theme requires a theme name.");
     } else if (arg === "--port") {
-      if (i + 1 >= mainArgs.length) throw new Error("--port requires a port number.");
-      const parsed = Number(mainArgs[++i]);
+      const rawPort = optionValue(mainArgs, ++i, "--port requires a port number.");
+      const parsed = Number(rawPort);
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-        throw new Error(`Invalid port: ${mainArgs[i]}`);
+        throw new Error(`Invalid port: ${rawPort}`);
       }
       port = parsed;
     } else if (arg.startsWith("-")) {

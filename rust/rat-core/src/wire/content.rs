@@ -157,3 +157,34 @@ fn local_path(uri: &str) -> Option<String> {
     }
     Some(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_path_rejects_traversal_encoded_slashes_and_control_bytes() {
+        assert_eq!(
+            local_path("file:///tmp/notes.md").as_deref(),
+            Some("tmp/notes.md")
+        );
+        assert_eq!(
+            local_path("file:///tmp/caf%C3%A9%201.txt").as_deref(),
+            Some("tmp/café 1.txt")
+        );
+        for bad in [
+            "file://host/tmp/a.txt",
+            "file:///",
+            "file:///tmp/%2Fetc/passwd",
+            "file:///tmp/%2e%2e/etc/passwd",
+            "file:///tmp/../etc/passwd",
+            "file:///tmp/./a.txt",
+            "file:///tmp/a%00b.txt",
+            "file:///tmp/a\\b.txt",
+        ] {
+            assert_eq!(local_path(bad), None, "expected None for {bad}");
+        }
+        let too_long = format!("file:///{}", "a".repeat(4097));
+        assert_eq!(local_path(&too_long), None);
+    }
+}
