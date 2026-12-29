@@ -750,11 +750,12 @@ LUA
 echo "PASS: callable rex.exec, window_id resolution, and compact/iOS bounds"
 
 # Test 8: fresh_state_dir avoids same-second collisions and args.state with journal uses open
-rm -rf "$scratch/home/.local/share/rat-chat/sessions"
+rm -rf "$scratch/path_bin/agy" "$scratch/home/.local/share/rat-chat/sessions"
+now_sec="$(date +%s)"
 mkdir -p "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1"
 touch "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1/journal"
-mkdir -p "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1-$(date +%s)"
-touch "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1-$(date +%s)/journal"
+mkdir -p "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1-$now_sec"
+touch "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1-$now_sec/journal"
 
 HOME="$scratch/home" XDG_DATA_HOME="$scratch/home/.local/share" REPO_ROOT="$repo_root" TEST_TMP="$scratch" PATH="$scratch/path_bin:$PATH" "$lua_bin" - <<'LUA'
 local repo = assert(os.getenv("REPO_ROOT"))
