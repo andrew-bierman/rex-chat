@@ -12,84 +12,111 @@ import {
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
 import { Message, MessageContent } from "@/components/ai-elements/message";
-import {
-  Reasoning,
-  ReasoningContent,
-  ReasoningTrigger,
-} from "@/components/ai-elements/reasoning";
-import { Shimmer } from "@/components/ai-elements/shimmer";
-import {
-  Tool,
-  ToolContent as AiToolContent,
-  ToolHeader,
-  ToolInput,
-  ToolOutput,
-} from "@/components/ai-elements/tool";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import {
-  MessageSquareIcon,
-  MonitorIcon,
-  MoonIcon,
-  SearchIcon,
-  SunIcon,
-  TerminalIcon,
-  XIcon,
-} from "lucide-react";
+import { MessageSquareIcon, SearchIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   emptyStateCopy,
   extractLiveTurnView,
   isSendSettled,
-  mapToolStatusToPartState,
   mergeChatState,
 } from "./chat-state";
 import { ChatComposer } from "./ChatComposer";
+import { ChatHeader, type ConnectionState, type ThemeMode } from "./ChatHeader";
 import { CompletedTurnItem, extractTurnCopyText } from "./CompletedTurnItem";
 import { copyTextToClipboard } from "./CopyButton";
-import { MarkdownMessage } from "./MarkdownMessage";
+import { LiveTurnView } from "./LiveTurnView";
 import { PermissionOffers } from "./PermissionOffers";
-import { RichBlockView, ToolContentDiff } from "./RichBlockView";
+import { ShortcutsDialog } from "./ShortcutsDialog";
 import { filterCompletedTurns } from "./transcript-search";
+import { TranscriptSearchBar } from "./TranscriptSearchBar";
+import { isEditableTarget, stepFocusedTurn } from "./turn-navigation";
 
-type ConnectionState = "connecting" | "live" | "reconnecting";
+interface ConversationEffectsProps {
+  turnCount: number;
+  liveCursor: number | null;
+  focusedTurn: number | null;
+  onAtBottomChange: (atBottom: boolean) => void;
+  onUnreadDelta: (delta: number) => void;
+  onClearFocus: () => void;
+}
 
-function ConversationKeyboardNavigator() {
-  const { scrollToBottom } = useStickToBottomContext();
+function ConversationEffects({
+  turnCount,
+  liveCursor,
+  focusedTurn,
+  onAtBottomChange,
+  onUnreadDelta,
+  onClearFocus,
+}: ConversationEffectsProps) {
+  const { isAtBottom, scrollToBottom } = useStickToBottomContext();
+  const prevTurnCountRef = useRef(turnCount);
+  const prevCursorRef = useRef(liveCursor);
+  const isAtBottomRef = useRef(isAtBottom);
+  isAtBottomRef.current = isAtBottom;
+
+  useEffect(() => {
+    onAtBottomChange(isAtBottom);
+    if (isAtBottom) {
+      onClearFocus();
+    }
+  }, [isAtBottom, onAtBottomChange, onClearFocus]);
+
+  useEffect(() => {
+    const turnDelta = Math.max(0, turnCount - prevTurnCountRef.current);
+    const cursorAdvanced =
+      liveCursor !== null && liveCursor !== prevCursorRef.current;
+    prevTurnCountRef.current = turnCount;
+    prevCursorRef.current = liveCursor;
+
+    if (!isAtBottomRef.current) {
+      if (turnDelta > 0) {
+        onUnreadDelta(turnDelta);
+      } else if (cursorAdvanced) {
+        onUnreadDelta(1);
+      }
+    }
+  }, [turnCount, liveCursor, onUnreadDelta]);
+
+  useEffect(() => {
+    if (focusedTurn === null) return;
+    const el = document.querySelector<HTMLElement>(
+      `[data-turn-index="${focusedTurn}"]`,
+    );
+    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [focusedTurn]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const inEditable =
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        Boolean(target?.isContentEditable);
-      if (inEditable) return;
+      if (isEditableTarget(event.target)) return;
 
       if (
         event.key === "End" ||
         ((event.metaKey || event.ctrlKey) && event.key === "ArrowDown")
       ) {
         event.preventDefault();
+        onClearFocus();
         void scrollToBottom();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [scrollToBottom]);
+  }, [scrollToBottom, onClearFocus]);
 
   return null;
 }
 
-type ThemeMode = "system" | "light" | "dark";
-
 function useThemeMode() {
   const [mode, setMode] = useState<ThemeMode>(() => {
-    if (typeof document !== "undefined" && document.documentElement.dataset.rexThemeActive === "1") {
-      return document.documentElement.classList.contains("dark") ? "dark" : "light";
+    if (
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.rexThemeActive === "1"
+    ) {
+      return document.documentElement.classList.contains("dark")
+        ? "dark"
+        : "light";
     }
     return "system";
   });
@@ -134,18 +161,25 @@ export function ChatApp() {
   );
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [focusedTurn, setFocusedTurn] = useState<number | null>(null);
+  const [unreadCount, setUnreadCount] = useState(0);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const stateRef = useRef<ChatState | null>(null);
   const completedRef = useRef<CompletedTurn[]>([]);
-  // The revision at which the server accepted the send we are waiting on.
   const sendRevisionRef = useRef<number | null>(null);
   const uncertainRef = useRef(false);
   uncertainRef.current = uncertain;
 
   const settleSend = useCallback(() => {
     const latest = stateRef.current;
-    if (sendRevisionRef.current === null || !isSendSettled(latest, sendRevisionRef.current)) return;
+    if (
+      sendRevisionRef.current === null ||
+      !isSendSettled(latest, sendRevisionRef.current)
+    ) {
+      return;
+    }
     sendRevisionRef.current = null;
     setAwaitingSend(false);
     if (latest?.submission === "complete" || latest?.submission === "stopped") {
@@ -154,21 +188,24 @@ export function ChatApp() {
     }
   }, []);
 
-  const applyIncomingState = useCallback((incoming: ChatState) => {
-    const merged = mergeChatState(
-      stateRef.current,
-      incoming,
-      completedRef.current,
-    );
-    if (!merged) return;
+  const applyIncomingState = useCallback(
+    (incoming: ChatState) => {
+      const merged = mergeChatState(
+        stateRef.current,
+        incoming,
+        completedRef.current,
+      );
+      if (!merged) return;
 
-    stateRef.current = merged.state;
-    completedRef.current = merged.completedTurns;
-    setState(merged.state);
-    setCompletedTurns(merged.completedTurns);
+      stateRef.current = merged.state;
+      completedRef.current = merged.completedTurns;
+      setState(merged.state);
+      setCompletedTurns(merged.completedTurns);
 
-    settleSend();
-  }, [settleSend]);
+      settleSend();
+    },
+    [settleSend],
+  );
 
   useEffect(() => {
     let active = true;
@@ -194,16 +231,11 @@ export function ChatApp() {
       (next) => {
         if (active) {
           setConnectionState("live");
-          // An unconfirmed action keeps its explanation while it blocks input.
           if (!uncertainRef.current) setLocalNotice("");
           applyIncomingState(next);
         }
       },
       (err) => {
-        // Report a dropped stream even after the first state has loaded;
-        // otherwise the header keeps showing the last status while nothing
-        // is updating. The next stream message clears it. An existing notice
-        // (for example an unconfirmed action) is more specific, so keep it.
         if (active) {
           setConnectionState("reconnecting");
           setLocalNotice((prev) => prev || err.message);
@@ -298,18 +330,42 @@ export function ChatApp() {
       await client.focusTerminal();
     } catch (error) {
       setLocalNotice(
-        error instanceof Error ? error.message : "Failed to focus original terminal.",
+        error instanceof Error
+          ? error.message
+          : "Failed to focus original terminal.",
       );
     }
   }, [client]);
 
+  const visibleTurns = useMemo(
+    () => filterCompletedTurns(completedTurns, searchQuery),
+    [completedTurns, searchQuery],
+  );
+
+  const visibleIndices = useMemo(
+    () => visibleTurns.map((item) => item.index),
+    [visibleTurns],
+  );
+
+  const stepTurn = useCallback(
+    (direction: "prev" | "next") => {
+      setFocusedTurn((prev) => stepFocusedTurn(prev, direction, visibleIndices));
+    },
+    [visibleIndices],
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const inEditable = isEditableTarget(event.target);
+
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setSearchOpen(true);
         requestAnimationFrame(() => searchInputRef.current?.focus());
-      } else if (
+        return;
+      }
+
+      if (
         (event.metaKey || event.ctrlKey) &&
         event.shiftKey &&
         event.key.toLowerCase() === "c"
@@ -323,11 +379,26 @@ export function ChatApp() {
             break;
           }
         }
-      } else if (event.key === "Escape") {
-        if (searchOpen) {
+        return;
+      }
+
+      if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        event.preventDefault();
+        stepTurn(event.key === "ArrowUp" ? "prev" : "next");
+        return;
+      }
+
+      if (event.key === "Escape") {
+        if (shortcutsOpen) {
+          event.preventDefault();
+          setShortcutsOpen(false);
+        } else if (searchOpen) {
           event.preventDefault();
           setSearchOpen(false);
           setSearchQuery("");
+        } else if (focusedTurn !== null) {
+          event.preventDefault();
+          setFocusedTurn(null);
         } else if (
           stateRef.current?.turn?.active &&
           !stateRef.current.turn.stopping &&
@@ -337,21 +408,48 @@ export function ChatApp() {
           event.preventDefault();
           handleStop();
         }
+        return;
+      }
+
+      if (inEditable) return;
+
+      if (event.key === "j") {
+        event.preventDefault();
+        stepTurn("next");
+      } else if (event.key === "k") {
+        event.preventDefault();
+        stepTurn("prev");
+      } else if (event.key === "?") {
+        event.preventDefault();
+        setShortcutsOpen((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [searchOpen, writing, handleStop]);
+  }, [searchOpen, shortcutsOpen, focusedTurn, writing, handleStop, stepTurn]);
 
   const liveTurn = useMemo(
     () => (state?.turn?.active ? extractLiveTurnView(state.turn) : null),
     [state?.turn],
   );
 
-  const visibleTurns = useMemo(
-    () => filterCompletedTurns(completedTurns, searchQuery),
-    [completedTurns, searchQuery],
-  );
+  const activeMatchPosition = useMemo(() => {
+    if (focusedTurn === null) return null;
+    const pos = visibleIndices.indexOf(focusedTurn);
+    return pos === -1 ? null : pos;
+  }, [focusedTurn, visibleIndices]);
+
+  const handleAtBottomChange = useCallback((atBottom: boolean) => {
+    if (atBottom) setUnreadCount(0);
+  }, []);
+
+  const handleUnreadDelta = useCallback((delta: number) => {
+    setUnreadCount((prev) => prev + delta);
+  }, []);
+
+  const clearFocusedTurn = useCallback(() => {
+    setFocusedTurn(null);
+  }, []);
 
   const emptyCopy = emptyStateCopy(state !== null, localNotice);
   const statusText = uncertain
@@ -368,139 +466,59 @@ export function ChatApp() {
   return (
     <TooltipProvider>
       <div className="flex h-dvh flex-col overflow-x-hidden bg-background text-foreground">
-        {/* Compact macOS Liquid Glass Title / Status Header */}
-        <header className="rat-glass-surface sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between border-x-0 border-t-0 px-2.5 sm:px-3.5">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              aria-label={connectionTitle}
-              className={`inline-block size-2 rounded-full shrink-0 ${
-                connectionState === "live"
-                  ? "bg-emerald-500"
-                  : "bg-amber-500 animate-pulse"
-              }`}
-              title={connectionTitle}
-            />
-            <h1 className="truncate text-xs font-semibold tracking-tight">
-              Rex Chat
-            </h1>
-            {state?.session && (
-              <Badge
-                className="hidden sm:inline-flex rounded-md px-1.5 py-0 font-mono text-[10px] font-normal"
-                variant="secondary"
-              >
-                {state.session}
-              </Badge>
-            )}
-            {client.isMock && (
-              <Badge
-                className="rounded-md px-1.5 py-0 text-[10px]"
-                variant="outline"
-              >
-                Mock
-              </Badge>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 sm:gap-2">
-            <Badge
-              aria-live="polite"
-              className="max-w-[130px] sm:max-w-[240px] truncate rounded-full px-2 sm:px-2.5 py-0.5 text-[11px] font-normal"
-              role="status"
-              title={statusText}
-              variant={uncertain ? "destructive" : "secondary"}
-            >
-              {isLive ? <Shimmer duration={1.4}>{statusText}</Shimmer> : statusText}
-            </Badge>
-            <Button
-              aria-label="Search transcript (Ctrl/Cmd+K)"
-              aria-pressed={searchOpen}
-              className="size-8 sm:size-7 rounded-md"
-              onClick={() => {
-                setSearchOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    requestAnimationFrame(() => searchInputRef.current?.focus());
-                  } else {
-                    setSearchQuery("");
-                  }
-                  return next;
-                });
-              }}
-              size="icon"
-              title="Search transcript (⌘K / Ctrl+K)"
-              type="button"
-              variant={searchOpen ? "secondary" : "ghost"}
-            >
-              <SearchIcon className="size-3.5" />
-            </Button>
-            <Button
-              aria-label="Focus original terminal"
-              className="size-8 sm:size-7 rounded-md"
-              onClick={() => void handleFocusTerminal()}
-              size="icon"
-              title="Focus original terminal"
-              type="button"
-              variant="ghost"
-            >
-              <TerminalIcon className="size-3.5" />
-            </Button>
-            <Button
-              aria-label={`Theme: ${mode}`}
-              className="size-8 sm:size-7 rounded-md"
-              onClick={cycleTheme}
-              size="icon"
-              title={`Theme: ${mode} (click to switch)`}
-              type="button"
-              variant="ghost"
-            >
-              {mode === "dark" ? (
-                <MoonIcon className="size-3.5" />
-              ) : mode === "light" ? (
-                <SunIcon className="size-3.5" />
-              ) : (
-                <MonitorIcon className="size-3.5" />
-              )}
-            </Button>
-          </div>
-        </header>
+        <ChatHeader
+          connectionState={connectionState}
+          connectionTitle={connectionTitle}
+          isLive={isLive}
+          isMock={client.isMock}
+          mode={mode}
+          onCycleTheme={cycleTheme}
+          onFocusTerminal={() => void handleFocusTerminal()}
+          onToggleSearch={() => {
+            setSearchOpen((prev) => {
+              const next = !prev;
+              if (next) {
+                requestAnimationFrame(() => searchInputRef.current?.focus());
+              } else {
+                setSearchQuery("");
+              }
+              return next;
+            });
+          }}
+          onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
+          searchOpen={searchOpen}
+          session={state?.session}
+          shortcutsOpen={shortcutsOpen}
+          statusText={statusText}
+          uncertain={uncertain}
+          unreadCount={unreadCount}
+        />
 
         {searchOpen && (
-          <div className="rat-glass-surface z-10 border-x-0 border-t-0 px-2.5 py-1.5 sm:px-3.5">
-            <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
-              <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
-              <Input
-                aria-label="Filter transcript turns"
-                className="h-7 flex-1 border-0 bg-transparent px-1 text-xs shadow-none focus-visible:ring-0"
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Filter turns by prompt, reply, file, or diff…"
-                ref={searchInputRef}
-                value={searchQuery}
-              />
-              {searchQuery.trim() && (
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                  {visibleTurns.length}/{completedTurns.length}
-                </span>
-              )}
-              <Button
-                aria-label="Close transcript search"
-                className="size-6 rounded-md"
-                onClick={() => {
-                  setSearchOpen(false);
-                  setSearchQuery("");
-                }}
-                size="icon"
-                type="button"
-                variant="ghost"
-              >
-                <XIcon className="size-3.5" />
-              </Button>
-            </div>
-          </div>
+          <TranscriptSearchBar
+            activeMatchPosition={activeMatchPosition}
+            inputRef={searchInputRef}
+            matchCount={visibleTurns.length}
+            onClose={() => {
+              setSearchOpen(false);
+              setSearchQuery("");
+            }}
+            onQueryChange={setSearchQuery}
+            onStepMatch={stepTurn}
+            query={searchQuery}
+            totalCount={completedTurns.length}
+          />
         )}
 
-        {/* Scrollable Transcript */}
         <Conversation className="flex-1 min-h-0">
-          <ConversationKeyboardNavigator />
+          <ConversationEffects
+            focusedTurn={focusedTurn}
+            liveCursor={state?.turn?.active ? state.turn.cursor : null}
+            onAtBottomChange={handleAtBottomChange}
+            onClearFocus={clearFocusedTurn}
+            onUnreadDelta={handleUnreadDelta}
+            turnCount={completedTurns.length}
+          />
           <ConversationContent className="mx-auto w-full max-w-3xl gap-3 px-2 py-3 sm:gap-5 sm:px-4 sm:py-5">
             {completedTurns.length === 0 &&
               !state?.pending &&
@@ -523,7 +541,12 @@ export function ChatApp() {
               )}
 
             {visibleTurns.map(({ turn, index: idx }) => (
-              <CompletedTurnItem index={idx} key={`turn-${idx}`} turn={turn} />
+              <CompletedTurnItem
+                index={idx}
+                isFocused={focusedTurn === idx}
+                key={`turn-${idx}`}
+                turn={turn}
+              />
             ))}
 
             {state?.pending !== null && state?.pending !== undefined && (
@@ -539,96 +562,17 @@ export function ChatApp() {
               </Message>
             )}
 
-            {liveTurn && (
-              <Message from="assistant">
-                <MessageContent className="w-full min-w-0 space-y-2.5 break-words [overflow-wrap:anywhere]">
-                  {liveTurn.thoughts.length > 0 && (
-                    <Reasoning defaultOpen isStreaming>
-                      <ReasoningTrigger />
-                      <ReasoningContent>
-                        {liveTurn.thoughts.join("\n\n")}
-                      </ReasoningContent>
-                    </Reasoning>
-                  )}
-
-                  {liveTurn.tools.map((tool) => (
-                    <Tool
-                      className="rat-glass-surface rounded-lg overflow-hidden"
-                      key={tool.tool_call_id}
-                    >
-                      <ToolHeader
-                        state={mapToolStatusToPartState(tool.status)}
-                        title={tool.title}
-                        type="tool-invocation"
-                      />
-                      {(tool.rawInput !== undefined ||
-                        tool.rawOutput !== undefined ||
-                        (tool.content && tool.content.length > 0)) && (
-                        <AiToolContent>
-                          {tool.rawInput !== undefined && (
-                            <ToolInput input={tool.rawInput} />
-                          )}
-                          {tool.content?.map((tc, tcIdx) => (
-                            <ToolContentDiff
-                              key={`${tool.tool_call_id}-tc-${tcIdx}`}
-                              tool={tc}
-                            />
-                          ))}
-                          {tool.rawOutput !== undefined && (
-                            <ToolOutput
-                              errorText={undefined}
-                              output={
-                                typeof tool.rawOutput === "string"
-                                  ? tool.rawOutput
-                                  : JSON.stringify(tool.rawOutput, null, 2)
-                              }
-                            />
-                          )}
-                        </AiToolContent>
-                      )}
-                    </Tool>
-                  ))}
-
-                  {liveTurn.richBlocks.map((entry, idx) => (
-                    <RichBlockView
-                      entry={entry}
-                      isStreaming
-                      key={`live-block-${idx}`}
-                    />
-                  ))}
-
-                  {liveTurn.assistantText ? (
-                    <MarkdownMessage text={liveTurn.assistantText} />
-                  ) : (
-                    liveTurn.thoughts.length === 0 &&
-                    liveTurn.tools.length === 0 &&
-                    liveTurn.richBlocks.length === 0 && (
-                      <Shimmer className="text-sm" duration={1.5}>
-                        Working…
-                      </Shimmer>
-                    )
-                  )}
-
-                  {liveTurn.dropped && (
-                    <p className="text-xs text-muted-foreground italic">
-                      Earlier live updates omitted.
-                    </p>
-                  )}
-                </MessageContent>
-              </Message>
-            )}
+            {liveTurn && <LiveTurnView liveTurn={liveTurn} />}
           </ConversationContent>
           <ConversationScrollButton className="rat-glass-surface" />
         </Conversation>
 
-        {/* Permission Confirmation Cards */}
         <PermissionOffers
           disabled={writing || uncertain}
           offers={state?.offers ?? []}
           onRespond={handlePermission}
         />
 
-        {/* Composer */}
         <ChatComposer
           attachments={attachments}
           awaitingSend={awaitingSend}
@@ -644,6 +588,11 @@ export function ChatApp() {
           text={text}
           uncertain={uncertain}
           writing={writing}
+        />
+
+        <ShortcutsDialog
+          onClose={() => setShortcutsOpen(false)}
+          open={shortcutsOpen}
         />
       </div>
     </TooltipProvider>

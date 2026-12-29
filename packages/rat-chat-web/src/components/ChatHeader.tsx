@@ -1,0 +1,157 @@
+import { Shimmer } from "@/components/ai-elements/shimmer";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  KeyboardIcon,
+  MonitorIcon,
+  MoonIcon,
+  SearchIcon,
+  SunIcon,
+  TerminalIcon,
+} from "lucide-react";
+
+export type ConnectionState = "connecting" | "live" | "reconnecting";
+export type ThemeMode = "system" | "light" | "dark";
+
+export interface ChatHeaderProps {
+  connectionState: ConnectionState;
+  connectionTitle: string;
+  session?: string | null;
+  isMock: boolean;
+  statusText: string;
+  isLive: boolean;
+  uncertain: boolean;
+  unreadCount: number;
+  searchOpen: boolean;
+  shortcutsOpen: boolean;
+  mode: ThemeMode;
+  onToggleSearch: () => void;
+  onToggleShortcuts: () => void;
+  onFocusTerminal: () => void;
+  onCycleTheme: () => void;
+}
+
+export function ChatHeader({
+  connectionState,
+  connectionTitle,
+  session,
+  isMock,
+  statusText,
+  isLive,
+  uncertain,
+  unreadCount,
+  searchOpen,
+  shortcutsOpen,
+  mode,
+  onToggleSearch,
+  onToggleShortcuts,
+  onFocusTerminal,
+  onCycleTheme,
+}: ChatHeaderProps) {
+  return (
+    <header className="rat-glass-surface sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between border-x-0 border-t-0 px-2.5 sm:px-3.5">
+      <div className="flex items-center gap-2 min-w-0">
+        <span
+          aria-label={connectionTitle}
+          className={`inline-block size-2 rounded-full shrink-0 ${
+            connectionState === "live"
+              ? "bg-emerald-500"
+              : "bg-amber-500 animate-pulse"
+          }`}
+          title={connectionTitle}
+        />
+        <h1 className="truncate text-xs font-semibold tracking-tight">
+          Rex Chat
+        </h1>
+        {session && (
+          <Badge
+            className="hidden sm:inline-flex rounded-md px-1.5 py-0 font-mono text-[10px] font-normal"
+            variant="secondary"
+          >
+            {session}
+          </Badge>
+        )}
+        {isMock && (
+          <Badge
+            className="rounded-md px-1.5 py-0 text-[10px]"
+            variant="outline"
+          >
+            Mock
+          </Badge>
+        )}
+        {unreadCount > 0 && (
+          <Badge
+            className="rounded-full px-1.5 py-0 text-[10px] font-medium bg-primary text-primary-foreground"
+            title={`${unreadCount} unread update${unreadCount === 1 ? "" : "s"} below`}
+          >
+            {unreadCount} new
+          </Badge>
+        )}
+      </div>
+
+      <div className="flex items-center gap-1 sm:gap-1.5">
+        <Badge
+          aria-live="polite"
+          className="max-w-[115px] sm:max-w-[240px] truncate rounded-full px-2 sm:px-2.5 py-0.5 text-[11px] font-normal"
+          role="status"
+          title={statusText}
+          variant={uncertain ? "destructive" : "secondary"}
+        >
+          {isLive ? <Shimmer duration={1.4}>{statusText}</Shimmer> : statusText}
+        </Badge>
+        <Button
+          aria-label="Search transcript (Ctrl/Cmd+K)"
+          aria-pressed={searchOpen}
+          className="size-8 sm:size-7 rounded-md"
+          onClick={onToggleSearch}
+          size="icon"
+          title="Search transcript (⌘K / Ctrl+K)"
+          type="button"
+          variant={searchOpen ? "secondary" : "ghost"}
+        >
+          <SearchIcon className="size-3.5" />
+        </Button>
+        <Button
+          aria-label="Keyboard shortcuts (?)"
+          aria-pressed={shortcutsOpen}
+          className="hidden sm:inline-flex size-7 rounded-md"
+          onClick={onToggleShortcuts}
+          size="icon"
+          title="Keyboard shortcuts (?)"
+          type="button"
+          variant={shortcutsOpen ? "secondary" : "ghost"}
+        >
+          <KeyboardIcon className="size-3.5" />
+        </Button>
+        <Button
+          aria-label="Focus original terminal"
+          className="size-8 sm:size-7 rounded-md"
+          onClick={onFocusTerminal}
+          size="icon"
+          title="Focus original terminal"
+          type="button"
+          variant="ghost"
+        >
+          <TerminalIcon className="size-3.5" />
+        </Button>
+        <Button
+          aria-label={`Theme: ${mode}`}
+          className="size-8 sm:size-7 rounded-md"
+          onClick={onCycleTheme}
+          size="icon"
+          title={`Theme: ${mode} (click to switch)`}
+          type="button"
+          variant="ghost"
+        >
+          {mode === "dark" ? (
+            <MoonIcon className="size-3.5" />
+          ) : mode === "light" ? (
+            <SunIcon className="size-3.5" />
+          ) : (
+            <MonitorIcon className="size-3.5" />
+          )}
+        </Button>
+      </div>
+    </header>
+  );
+}
