@@ -194,5 +194,32 @@ describe("http helpers & custom presets validation", () => {
     expect(toPublicPresets(loaded)).toEqual([
       { id: "demo", label: "Demo", default_cwd: path.join(os.homedir(), "proj") },
     ]);
+
+    const duplicateIds = path.join(dir, "dup-ids.json");
+    fs.writeFileSync(
+      duplicateIds,
+      JSON.stringify([
+        { id: "dup", label: "First", command: ["/bin/echo"] },
+        { id: "dup", label: "Second", command: ["/bin/echo"] },
+      ]),
+      "utf8",
+    );
+    expect(() => loadCustomPresets(duplicateIds)).toThrow(/Duplicate preset id "dup"/);
+
+    const blankId = path.join(dir, "blank-id.json");
+    fs.writeFileSync(
+      blankId,
+      JSON.stringify([{ id: "   ", label: "Blank", command: ["/bin/echo"] }]),
+      "utf8",
+    );
+    expect(() => loadCustomPresets(blankId)).toThrow(/missing string "id"/);
+
+    const nulCmd = path.join(dir, "nul-cmd.json");
+    fs.writeFileSync(
+      nulCmd,
+      JSON.stringify([{ id: "a", label: "A", command: ["/bin/echo\0bad"] }]),
+      "utf8",
+    );
+    expect(() => loadCustomPresets(nulCmd)).toThrow(/non-empty string\[\] "command"/);
   });
 });

@@ -119,9 +119,10 @@ export function parseServiceCliArgs(argv: string[]): ParsedServiceArgs {
     if (arg === "--host") {
       host = optionValue(argv, ++i, "--host requires an address.");
     } else if (arg === "--port") {
-      const parsed = Number(optionValue(argv, ++i, "--port requires a port number."));
+      const rawPort = optionValue(argv, ++i, "--port requires a port number.");
+      const parsed = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-        throw new Error(`Invalid port: ${argv[i]}`);
+        throw new Error(`Invalid port: ${rawPort}`);
       }
       port = parsed;
     } else if (arg === "--sessions-dir") {
@@ -214,7 +215,10 @@ async function main(): Promise<void> {
     }),
   );
 
+  let stopping = false;
   const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
     service.stop(true);
     process.exit(0);
   };
