@@ -290,11 +290,13 @@ export function trimTrailingBlanks(text: string): string {
 }
 
 export function stripAnsi(text: string): string {
-  // Strip string sequences (OSC, DCS, SOS, PM, APC) with their payload, then CSI and 2-byte ESC sequences
+  // A capture can end inside an escape sequence, so every form also consumes a
+  // truncated sequence at the end of the text. String payloads (OSC, DCS, SOS,
+  // PM, APC) run until BEL or ST; an ESC that is not ST is payload, not text.
   return text
-    .replace(/\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-Z\\-_]/g, "");
+    .replace(/\x1b[\]PX^_](?:[^\x1b\x07]|\x1b(?!\\))*(?:\x07|\x1b\\|$)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*(?:[@-~]|$)/g, "") // CSI
+    .replace(/\x1b(?:[ -/]*[0-~]|$)/g, ""); // charset, 2-byte, and lone ESC
 }
 
 const PROMPT_LINE_RE = /^(?:❯|›|>|You:|User:)\s+(.+)$/;
