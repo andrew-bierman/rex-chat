@@ -28,22 +28,39 @@ export function isTrustedClick(event: { isTrusted?: boolean } | null | undefined
   return event?.isTrusted === true;
 }
 
-export function mergeChatState(
+/** Where a state came from: a live stream frame, or the reply to a request. */
+export type ChatStateOrigin = "stream" | "response";
+
+export type ChatStateUpdate =
+  | { kind: "applied"; state: ChatState; completedTurns: CompletedTurn[] }
+  /** The current state is at least as new, so there is nothing to do. */
+  | { kind: "stale" }
+  /** A delta whose base is missing here. Only a full frame can catch up. */
+  | { kind: "gap" };
+
+/**
+ * Applies an incoming state to the current one.
+ *
+ * The bridge bumps `revision` on user actions, not on every agent update, so a
+ * reply and later stream frames can share a revision. It takes the reply in the
+ * same tick as the bump, which makes any stream frame at that revision at least
+ * as new. A reply that arrives after such a frame must not overwrite it.
+ */
+export function reconcileChatState(
   current: ChatState | null,
   incoming: ChatState,
   completedTurns: CompletedTurn[],
-): { state: ChatState; completedTurns: CompletedTurn[] } | null {
-  if (current && incoming.revision < current.revision) {
-    return null;
+  origin: ChatStateOrigin,
+): ChatStateUpdate {
+  if (current) {
+    if (incoming.revision < current.revision) return { kind: "stale" };
+    if (origin === "response" && incoming.revision === current.revision) {
+      return { kind: "stale" };
+    }
   }
 
-  const nextCompleted = [...completedTurns];
   const historyFrom = incoming.history_from ?? 0;
-  if (historyFrom <= nextCompleted.length) {
-    // The incoming turns are authoritative, not just longer: a mirrored
-    // terminal revises its last reply as it grows and drops turns that scroll off.
-    nextCompleted.splice(historyFrom, Infinity, ...incoming.history);
-  }
+  if (historyFrom > completedTurns.length) return { kind: "gap" };
 
   let nextTurn = incoming.turn;
   if (nextTurn && nextTurn.events === null) {
@@ -52,7 +69,7 @@ export function mergeChatState(
       nextTurn.id !== current.turn.id ||
       nextTurn.cursor !== current.turn.cursor
     ) {
-      return null;
+      return { kind: "gap" };
     }
     nextTurn = {
       ...nextTurn,
@@ -61,12 +78,38 @@ export function mergeChatState(
   }
 
   return {
+    kind: "applied",
     state: {
       ...incoming,
       turn: nextTurn,
     },
-    completedTurns: nextCompleted,
+    // The incoming turns are authoritative, not just longer: a mirrored
+    // terminal revises its last reply as it grows and drops turns that scroll off.
+    completedTurns: [...completedTurns.slice(0, historyFrom), ...incoming.history],
   };
+}
+
+/** Applies a stream frame, or returns null when it is stale or leaves a gap. */
+export function mergeChatState(
+  current: ChatState | null,
+  incoming: ChatState,
+  completedTurns: CompletedTurn[],
+): { state: ChatState; completedTurns: CompletedTurn[] } | null {
+  const update = reconcileChatState(current, incoming, completedTurns, "stream");
+  if (update.kind !== "applied") return null;
+  return { state: update.state, completedTurns: update.completedTurns };
+}
+
+/** Shortest time between two automatic resyncs. */
+export const RESYNC_INTERVAL_MS = 1_000;
+
+/**
+ * How long to wait before the next resync. It is delayed rather than skipped:
+ * after a gap there may be no later frame to trigger another one.
+ */
+export function resyncDelay(lastResyncAt: number | null, now: number): number {
+  if (lastResyncAt === null) return 0;
+  return Math.max(0, RESYNC_INTERVAL_MS - (now - lastResyncAt));
 }
 
 /**
