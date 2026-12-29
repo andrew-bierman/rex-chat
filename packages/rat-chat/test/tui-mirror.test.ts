@@ -539,6 +539,17 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     ]);
   });
 
+  test("a fence that never closes does not hide later prompts, and table borders survive", () => {
+    const truncated = ["❯ First", "output cut off here", "```", "❯ Second", "Second reply", "❯ Third"].join("\n");
+    const parsed = parseTerminalCaptureToHistory(truncated);
+    expect(parsed.history.map((turn) => turn.prompt)).toEqual(["First", "Second"]);
+    expect(parsed.history[1]?.reply).toBe("Second reply");
+    expect(parsed.trailingUserPrompt).toBe("Third");
+
+    const table = ["┌─────┬─────┐", "│ a   │ b   │", "└─────┴─────┘"].join("\n");
+    expect(parseTerminalCaptureToHistory(`❯ Show a table\n${table}`).history[0]?.reply).toBe(table);
+  });
+
   test("parseCliArgs parses --server/-S and RexTerminalMirrorTransport forwards -S and caches pane title", async () => {
     const parsedLong = parseCliArgs([
       "mirror",

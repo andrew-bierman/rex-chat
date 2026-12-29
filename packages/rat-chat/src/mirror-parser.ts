@@ -32,7 +32,7 @@ const BOXED_CONTINUATION_RE = /^\s*[│┃]\s{2,}([^\s│┃][^│┃]*?)\s*(?:[
 const CODE_FENCE_RE = /^\s*(`{3,}|~{3,})/;
 
 // Decorative TUI composer box borders & horizontal rules.
-const BOX_BORDER_LINE_RE = /^\s*(?:[╭┌├╰└][─━═┬┴┼─]{3,}[╮┐┤╯┘]?|[─━═]{8,})\s*$/;
+const BOX_BORDER_LINE_RE = /^\s*(?:[╭┌├╰└][─━═]{3,}[╮┐┤╯┘]?|[─━═]{8,})\s*$/;
 // Empty composer cursor line at the bottom of TUI panes (`❯`, `›`, `>`, `│ > │`, `│   │`).
 const EMPTY_COMPOSER_LINE_RE = /^\s*(?:[❯›>]\s*|[│┃]\s*(?:[❯›>]\s*)?[│┃]?)\s*$/;
 // Trailing TUI status/shortcut footer hints & live thinking spinners.
@@ -57,33 +57,30 @@ function stripTrailingNoiseLines(lines: string[]): string[] {
   return end === lines.length ? lines : lines.slice(0, end);
 }
 
-interface FenceTracker {
-  markerChar: string | null;
-  markerLen: number;
-}
-
-function updateFence(tracker: FenceTracker, line: string): boolean {
-  const match = CODE_FENCE_RE.exec(line);
-  if (!match) return tracker.markerChar !== null;
-  const fence = match[1]!;
-  const ch = fence[0]!;
-  if (tracker.markerChar === null) {
-    const rest = line.slice(match[0].length);
+/**
+ * Marks the lines that belong to a closed Markdown code block. A fence that never
+ * closes is ignored: a capture can start or end part-way through a block, and
+ * treating the rest of the screen as code would hide every later prompt.
+ */
+function fencedLines(lines: string[]): boolean[] {
+  const inside = new Array<boolean>(lines.length).fill(false);
+  for (let start = 0; start < lines.length; start += 1) {
+    const open = CODE_FENCE_RE.exec(lines[start]!);
+    if (!open) continue;
+    const fence = open[1]!;
     // CommonMark §4.5: backtick info strings cannot contain backticks, so
-    // single-line ```inline``` spans never open an unclosed code block.
-    if (ch === "`" && rest.includes("`")) {
-      return false;
+    // single-line ```inline``` spans never open a code block.
+    if (fence[0] === "`" && lines[start]!.slice(open[0].length).includes("`")) continue;
+    for (let end = start + 1; end < lines.length; end += 1) {
+      const close = CODE_FENCE_RE.exec(lines[end]!);
+      if (!close || close[1]![0] !== fence[0] || close[1]!.length < fence.length) continue;
+      if (!/^\s*[`~]+\s*$/.test(lines[end]!)) continue;
+      inside.fill(true, start, end + 1);
+      start = end;
+      break;
     }
-    tracker.markerChar = ch;
-    tracker.markerLen = fence.length;
-    return true;
   }
-  if (tracker.markerChar === ch && fence.length >= tracker.markerLen && /^\s*[`~]+\s*$/.test(line)) {
-    tracker.markerChar = null;
-    tracker.markerLen = 0;
-    return true; // closing fence line is still part of the code block
-  }
-  return true;
+  return inside;
 }
 
 function matchPromptLine(
@@ -125,9 +122,9 @@ export function parseTerminalCaptureToHistory(rawText: string): {
   // markers exist, or if bare `> ` is the capture's prompt convention.
   let hasStrongOrBoxedPrompt = false;
   let hasBareGtPrompt = false;
-  const pass1Fence: FenceTracker = { markerChar: null, markerLen: 0 };
-  for (const line of rawLines) {
-    if (updateFence(pass1Fence, line)) continue;
+  const inFence = fencedLines(rawLines);
+  for (const [index, line] of rawLines.entries()) {
+    if (inFence[index]) continue;
     const t = line.trimEnd();
     if (BOXED_PROMPT_RE.test(t) || STRONG_PROMPT_RE.test(t)) {
       hasStrongOrBoxedPrompt = true;
@@ -154,7 +151,6 @@ export function parseTerminalCaptureToHistory(rawText: string): {
   let currentPrompt: string | null = null;
   let inBoxedPrompt = false;
   let replyLines: string[] = [];
-  const fence: FenceTracker = { markerChar: null, markerLen: 0 };
 
   const flushTurn = () => {
     if (currentPrompt !== null) {
@@ -169,11 +165,11 @@ export function parseTerminalCaptureToHistory(rawText: string): {
     }
   };
 
-  for (const line of lines) {
+  // `lines` is a prefix of `rawLines`, so the fence marks line up by index.
+  for (const [index, line] of lines.entries()) {
     const trimmedEnd = line.trimEnd();
-    const insideFence = updateFence(fence, line);
 
-    if (!insideFence) {
+    if (!inFence[index]) {
       if (inBoxedPrompt) {
         if (BOX_BORDER_LINE_RE.test(trimmedEnd)) {
           inBoxedPrompt = false;
@@ -208,8 +204,7 @@ export function parseTerminalCaptureToHistory(rawText: string): {
     }
 
     if (currentPrompt !== null) {
-      // Strip leading assistant bullet prefix (`✦ ` in Gemini CLI / `● ` in Claude Code) only?
-      // Preserving reply lines verbatim keeps Markdown lists/formatting intact.
+      // Reply lines are kept verbatim so Markdown lists and formatting survive.
       replyLines.push(line);
     }
   }
