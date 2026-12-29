@@ -25,11 +25,6 @@ local function file_exists(path)
     end
     return false
   end
-  local ok = f:read(0)
-  if ok ~= nil then
-    f:close()
-    return true
-  end
   local _, read_err = f:read(1)
   f:close()
   return read_err == nil
@@ -417,13 +412,20 @@ return function(options)
     for line in out:gmatch("[^\r\n]+") do
       if line ~= "" and line ~= "." and line ~= ".." then
         local dir = root .. "/" .. line
-        sessions[#sessions + 1] = {
-          id = line,
-          state_dir = dir,
-          active = file_exists(dir .. "/sock"),
-        }
+        local has_sock = file_exists(dir .. "/sock")
+        if has_sock or file_exists(dir .. "/journal") then
+          sessions[#sessions + 1] = {
+            id = line,
+            state_dir = dir,
+            active = has_sock,
+          }
+        end
       end
     end
+    table.sort(sessions, function(a, b)
+      if a.active ~= b.active then return a.active end
+      return a.id < b.id
+    end)
     return sessions
   end
 

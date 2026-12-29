@@ -11,6 +11,52 @@ export function parseRequestUrl(req: Request): URL | null {
   }
 }
 
+export const BRIDGE_CSP_HEADER =
+  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'";
+
+export function securityHeaders(
+  extra: Record<string, string> = {},
+  csp?: string,
+): Record<string, string> {
+  return {
+    "Cache-Control": "no-store",
+    ...(csp ? { "Content-Security-Policy": csp } : {}),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    ...extra,
+  };
+}
+
+export function jsonResponse(
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+  csp?: string,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: securityHeaders(
+      {
+        "Content-Type": "application/json; charset=utf-8",
+        ...extraHeaders,
+      },
+      csp,
+    ),
+  });
+}
+
+export function parseCookies(header: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
 /**
  * Whether an SSE stream can take another snapshot. Every snapshot carries the
  * whole history, so queueing them for a client that stopped reading grows
