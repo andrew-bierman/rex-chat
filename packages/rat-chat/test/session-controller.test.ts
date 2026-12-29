@@ -3,14 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { OwnerClient } from "../src/owner";
 import { OwnerSessionController } from "../src/session-controller";
-import { startMockOwner, waitFor, type MockOwnerController } from "./mock-owner";
+import { makeTempStateDir, startMockOwner, waitFor, type MockOwnerController } from "./mock-owner";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-async function setup(): Promise<{ mock: MockOwnerController; ctrl: OwnerSessionController }> {
+async function setup(options: { cwd?: string } = {}): Promise<{ mock: MockOwnerController; ctrl: OwnerSessionController }> {
   const mock = await startMockOwner();
   cleanups.push(() => mock.close());
   const ctrl = new OwnerSessionController({
@@ -18,6 +18,7 @@ async function setup(): Promise<{ mock: MockOwnerController; ctrl: OwnerSessionC
     name: "Session",
     owner: new OwnerClient(mock.stateDir),
     hostLocation: { endpoint: "http://127.0.0.1:0", host_id: "host" },
+    ...options,
   });
   cleanups.push(() => ctrl.dispose());
   await ctrl.init();
@@ -118,6 +119,52 @@ describe("OwnerSessionController attachments", () => {
     mock.resolveSubmit({ result: { cursor: 1 } });
     await waitFor(() => ctrl.snapshot().submission === "complete", 3_000, "completion");
     expect(ctrl.snapshot().blocked).toBe(false);
+  });
+
+  function makeProject(contents: string): string {
+    const dir = makeTempStateDir("proj");
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(dir, "src"));
+    fs.writeFileSync(path.join(dir, "src", "main.ts"), contents);
+    return dir;
+  }
+
+  async function submittedAttachments(mock: MockOwnerController, ctrl: OwnerSessionController): Promise<unknown> {
+    const sent = await ctrl.send({ text: "look", attachments: [{ type: "reference", path: "src/main.ts" }] });
+    expect(sent.status).toBe(202);
+    const submit = await waitFor(() => mock.calls.find((c) => c.op === "submit"), 3_000, "submit");
+    mock.resolveSubmit({ result: { cursor: 1 } });
+    await waitFor(() => ctrl.snapshot().submission === "complete", 3_000, "completion");
+    return submit.attachments;
+  }
+
+  test("a relative reference resolves against the owner's launch directory", async () => {
+    const { mock, ctrl } = await setup();
+    const project = makeProject("hello");
+    const payload = { text: "look", attachments: [{ type: "reference", path: "src/main.ts" }] };
+
+    // Without a launch record there is nothing to resolve against. That miss is not remembered.
+    const refused = await ctrl.send(payload);
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({ error: "File reference must be an absolute path: src/main.ts" });
+
+    fs.writeFileSync(path.join(mock.stateDir, "launch.json"), JSON.stringify({ agent: "a", args: [], cwd: project }));
+    expect(await submittedAttachments(mock, ctrl)).toEqual([
+      { type: "resource_link", uri: `file://${project}/src/main.ts`, name: "main.ts", size: 5 },
+    ]);
+    // The launch directory is not reported as the session's own cwd.
+    expect(ctrl.summary({ endpoint: "", host_id: "" }).cwd).toBeUndefined();
+  });
+
+  test("the session's own cwd wins over the launch directory", async () => {
+    const project = makeProject("hello");
+    const other = makeProject("something else");
+    const { mock, ctrl } = await setup({ cwd: project });
+    fs.writeFileSync(path.join(mock.stateDir, "launch.json"), JSON.stringify({ agent: "a", args: [], cwd: other }));
+
+    expect(await submittedAttachments(mock, ctrl)).toEqual([
+      { type: "resource_link", uri: `file://${project}/src/main.ts`, name: "main.ts", size: 5 },
+    ]);
   });
 
   test("an attachment the bridge cannot convert is a 400 and never reaches the owner", async () => {

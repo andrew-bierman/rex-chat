@@ -1,4 +1,5 @@
-import { toOwnerAttachments } from "./attachments";
+import path from "node:path";
+import { readLaunchCwd, toOwnerAttachments } from "./attachments";
 import { OwnerClient, OwnerError, type DiscoverResult, type ReplayTurn, type TurnSnapshot } from "./owner";
 import type { ChatStateSnapshot, OfferItem } from "./server";
 import type { HostSseEvent, SessionLocation, SessionSummary } from "./service-types";
@@ -253,6 +254,7 @@ export class OwnerSessionController implements SessionController {
   private lastSummaryKey = "";
   private syncInFlight: Promise<void> | null = null;
   private disconnected = false;
+  private launchCwd: string | undefined;
 
   constructor(options: OwnerSessionControllerOptions) {
     this.id = options.id;
@@ -269,6 +271,17 @@ export class OwnerSessionController implements SessionController {
 
   public get rexLocation(): DiscoverResult["rex"] {
     return this.discovery.rex;
+  }
+
+  /**
+   * Where the agent runs, for resolving relative file references. A bridge
+   * session is opened without a `cwd`, so the owner's launch record supplies
+   * it. Kept out of `cwd`, which is reported to clients.
+   */
+  private workingDirectory(): string | undefined {
+    if (this.cwd !== undefined && path.isAbsolute(this.cwd)) return this.cwd;
+    this.launchCwd ??= readLaunchCwd(this.owner.stateDir);
+    return this.launchCwd;
   }
 
   private touch(): void {
@@ -462,7 +475,10 @@ export class OwnerSessionController implements SessionController {
     if (attachmentList.length > 8) {
       return { status: 400, body: { error: "Attach at most 8 items." } };
     }
-    const converted = toOwnerAttachments(attachmentList);
+    const converted = toOwnerAttachments(
+      attachmentList,
+      attachmentList.length > 0 ? { baseDir: this.workingDirectory() } : {},
+    );
     if (!converted.ok) {
       return { status: 400, body: { error: converted.error } };
     }
