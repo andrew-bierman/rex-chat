@@ -31,6 +31,8 @@ import { CompletedTurnItem, extractTurnCopyText } from "./CompletedTurnItem";
 import { copyTextToClipboard } from "./CopyButton";
 import { LiveTurnView } from "./LiveTurnView";
 import { PermissionOffers } from "./PermissionOffers";
+import { ReconnectBanner } from "./ReconnectBanner";
+import { deriveReconnectBanner } from "./reconnect-state";
 import {
   createPromptHistory,
   loadStoredPromptHistory,
@@ -189,6 +191,11 @@ export function ChatApp() {
   const [connectionState, setConnectionState] = useState<ConnectionState>(
     client.isMock ? "live" : "connecting",
   );
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === "undefined" ? true : navigator.onLine !== false,
+  );
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+  const [retrying, setRetrying] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -247,6 +254,30 @@ export function ChatApp() {
     [settleSend],
   );
 
+  const handleRetryConnection = useCallback(() => {
+    setRetrying(true);
+    setConnectionState("connecting");
+    setReconnectSeq((prev) => prev + 1);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOnline = () => {
+      setIsOnline(true);
+      handleRetryConnection();
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      setConnectionState("reconnecting");
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [handleRetryConnection]);
+
   useEffect(() => {
     let active = true;
 
@@ -255,12 +286,15 @@ export function ChatApp() {
       .then((initial) => {
         if (active) {
           setConnectionState("live");
+          setRetrying(false);
+          if (!uncertainRef.current) setLocalNotice("");
           applyIncomingState(initial);
         }
       })
       .catch((err) => {
         if (active) {
           setConnectionState("reconnecting");
+          setRetrying(false);
           setLocalNotice(
             err instanceof Error ? err.message : "Failed to load chat state.",
           );
@@ -271,6 +305,7 @@ export function ChatApp() {
       (next) => {
         if (active) {
           setConnectionState("live");
+          setRetrying(false);
           if (!uncertainRef.current) setLocalNotice("");
           applyIncomingState(next);
         }
@@ -278,6 +313,7 @@ export function ChatApp() {
       (err) => {
         if (active) {
           setConnectionState("reconnecting");
+          setRetrying(false);
           setLocalNotice((prev) => prev || err.message);
         }
       },
@@ -287,7 +323,7 @@ export function ChatApp() {
       active = false;
       unsubscribe();
     };
-  }, [client, applyIncomingState]);
+  }, [client, applyIncomingState, reconnectSeq]);
 
   const runMutation = useCallback(
     async (
@@ -686,6 +722,12 @@ export function ChatApp() {
       : connectionState === "connecting"
         ? "Connecting to live stream…"
         : "Reconnecting to live stream…";
+  const reconnectBanner = deriveReconnectBanner({
+    connectionState,
+    isOnline,
+    isMock: client.isMock,
+    notice: localNotice,
+  });
 
   return (
     <TooltipProvider>
@@ -725,6 +767,16 @@ export function ChatApp() {
             uncertain={uncertain}
             unreadCount={unreadCount}
           />
+
+        {reconnectBanner.visible && (
+          <ReconnectBanner
+            detail={reconnectBanner.detail}
+            offline={reconnectBanner.offline}
+            onRetry={handleRetryConnection}
+            retrying={retrying}
+            title={reconnectBanner.title}
+          />
+        )}
 
         {searchOpen && (
           <TranscriptSearchBar
