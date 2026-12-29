@@ -647,6 +647,38 @@ async function runPixelHost(bridgeUrl: string, transparent: boolean, theme?: str
   }
 }
 
+function registerBridgeSignals(shutdown: () => void): void {
+  process.on("SIGINT", () => {
+    shutdown();
+    process.exit(130);
+  });
+  process.on("SIGTERM", () => {
+    shutdown();
+    process.exit(143);
+  });
+  process.on("SIGHUP", () => {
+    shutdown();
+    process.exit(129);
+  });
+}
+
+async function runBridgeServe(
+  bridge: { url: string; token: string; port: number },
+  theme?: string,
+): Promise<number> {
+  const serveUrl =
+    theme && theme !== "auto"
+      ? `${bridge.url}&themePreset=${encodeURIComponent(theme)}`
+      : bridge.url;
+  process.stdout.write(
+    JSON.stringify({ url: serveUrl, token: bridge.token, port: bridge.port }) + "\n",
+  );
+  await new Promise(() => {
+    // Keep running until SIGINT / SIGTERM / SIGHUP
+  });
+  return 0;
+}
+
 async function main(): Promise<number> {
   const parsed = parseCliArgs(process.argv.slice(2));
   if (parsed.command === "help") {
@@ -673,27 +705,10 @@ async function main(): Promise<number> {
       stopGui();
       bridge.stop(true);
     };
-    process.on("SIGINT", () => {
-      shutdown();
-      process.exit(130);
-    });
-    process.on("SIGTERM", () => {
-      shutdown();
-      process.exit(143);
-    });
+    registerBridgeSignals(shutdown);
 
     if (parsed.serveOnly) {
-      const serveUrl =
-        parsed.theme && parsed.theme !== "auto"
-          ? `${bridge.url}&themePreset=${encodeURIComponent(parsed.theme)}`
-          : bridge.url;
-      process.stdout.write(
-        JSON.stringify({ url: serveUrl, token: bridge.token, port: bridge.port }) + "\n",
-      );
-      await new Promise(() => {
-        // Keep running until SIGINT / SIGTERM
-      });
-      return 0;
+      return runBridgeServe(bridge, parsed.theme);
     }
 
     try {
@@ -720,28 +735,10 @@ async function main(): Promise<number> {
     stopGui();
     bridge.stop(true);
   };
-
-  process.on("SIGINT", () => {
-    shutdown();
-    process.exit(130);
-  });
-  process.on("SIGTERM", () => {
-    shutdown();
-    process.exit(143);
-  });
+  registerBridgeSignals(shutdown);
 
   if (parsed.command === "serve") {
-    const serveUrl =
-      parsed.theme && parsed.theme !== "auto"
-        ? `${bridge.url}&themePreset=${encodeURIComponent(parsed.theme)}`
-        : bridge.url;
-    process.stdout.write(
-      JSON.stringify({ url: serveUrl, token: bridge.token, port: bridge.port }) + "\n",
-    );
-    await new Promise(() => {
-      // Keep running until SIGINT / SIGTERM
-    });
-    return 0;
+    return runBridgeServe(bridge, parsed.theme);
   }
 
   try {
