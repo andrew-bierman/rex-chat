@@ -16,10 +16,57 @@ import { memo } from "react";
 import { mapToolStatusToPartState, type LiveTurnView as LiveTurnData } from "./chat-state";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { RichBlockView, ToolContentDiff } from "./RichBlockView";
+import { useGlobalToolExpand } from "./tool-block-state";
 
 export interface LiveTurnViewProps {
   liveTurn: LiveTurnData;
 }
+
+const LiveToolItem = memo(function LiveToolItem({
+  tool,
+}: {
+  tool: LiveTurnData["tools"][number];
+}) {
+  const [open, setOpen] = useGlobalToolExpand(true);
+  return (
+    <Tool
+      className="rat-glass-surface group rounded-lg overflow-hidden"
+      onOpenChange={setOpen}
+      open={open}
+    >
+      <ToolHeader
+        state={mapToolStatusToPartState(tool.status)}
+        title={tool.title}
+        type="tool-invocation"
+      />
+      {(tool.rawInput !== undefined ||
+        tool.rawOutput !== undefined ||
+        (tool.content && tool.content.length > 0)) && (
+        <AiToolContent>
+          {tool.rawInput !== undefined && (
+            <ToolInput input={tool.rawInput} />
+          )}
+          {tool.content?.map((tc, tcIdx) => (
+            <ToolContentDiff
+              key={`${tool.tool_call_id}-tc-${tcIdx}`}
+              tool={tc}
+            />
+          ))}
+          {tool.rawOutput !== undefined && (
+            <ToolOutput
+              errorText={undefined}
+              output={
+                typeof tool.rawOutput === "string"
+                  ? tool.rawOutput
+                  : JSON.stringify(tool.rawOutput, null, 2)
+              }
+            />
+          )}
+        </AiToolContent>
+      )}
+    </Tool>
+  );
+});
 
 export const LiveTurnView = memo(function LiveTurnView({
   liveTurn,
@@ -37,41 +84,7 @@ export const LiveTurnView = memo(function LiveTurnView({
         )}
 
         {liveTurn.tools.map((tool) => (
-          <Tool
-            className="rat-glass-surface group rounded-lg overflow-hidden"
-            key={tool.tool_call_id}
-          >
-            <ToolHeader
-              state={mapToolStatusToPartState(tool.status)}
-              title={tool.title}
-              type="tool-invocation"
-            />
-            {(tool.rawInput !== undefined ||
-              tool.rawOutput !== undefined ||
-              (tool.content && tool.content.length > 0)) && (
-              <AiToolContent>
-                {tool.rawInput !== undefined && (
-                  <ToolInput input={tool.rawInput} />
-                )}
-                {tool.content?.map((tc, tcIdx) => (
-                  <ToolContentDiff
-                    key={`${tool.tool_call_id}-tc-${tcIdx}`}
-                    tool={tc}
-                  />
-                ))}
-                {tool.rawOutput !== undefined && (
-                  <ToolOutput
-                    errorText={undefined}
-                    output={
-                      typeof tool.rawOutput === "string"
-                        ? tool.rawOutput
-                        : JSON.stringify(tool.rawOutput, null, 2)
-                    }
-                  />
-                )}
-              </AiToolContent>
-            )}
-          </Tool>
+          <LiveToolItem key={tool.tool_call_id} tool={tool} />
         ))}
 
         {liveTurn.richBlocks.map((entry, idx) => (

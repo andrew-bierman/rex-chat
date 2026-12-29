@@ -32,6 +32,11 @@ import { LiveTurnView } from "./LiveTurnView";
 import { PermissionOffers } from "./PermissionOffers";
 import { ShortcutsDialog } from "./ShortcutsDialog";
 import {
+  findNextTurnWithTools,
+  ToolBlockControlContext,
+  type ToolBlockControl,
+} from "./tool-block-state";
+import {
   downloadMarkdownFile,
   formatTranscriptMarkdown,
   sanitizeExportFilename,
@@ -171,6 +176,10 @@ export function ChatApp() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusedTurn, setFocusedTurn] = useState<number | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [toolControl, setToolControl] = useState<ToolBlockControl>({
+    generation: 0,
+    expanded: null,
+  });
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const stateRef = useRef<ChatState | null>(null);
@@ -361,6 +370,20 @@ export function ChatApp() {
     [visibleIndices],
   );
 
+  const stepToolTurn = useCallback(
+    (direction: "prev" | "next") => {
+      setFocusedTurn((prev) => findNextTurnWithTools(visibleTurns, prev, direction));
+    },
+    [visibleTurns],
+  );
+
+  const toggleAllToolBlocks = useCallback(() => {
+    setToolControl((prev) => ({
+      generation: prev.generation + 1,
+      expanded: !(prev.expanded ?? false),
+    }));
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const inEditable = isEditableTarget(event.target);
@@ -438,6 +461,15 @@ export function ChatApp() {
       } else if (event.key === "k") {
         event.preventDefault();
         stepTurn("prev");
+      } else if (event.key === "t") {
+        event.preventDefault();
+        stepToolTurn("next");
+      } else if (event.key === "T") {
+        event.preventDefault();
+        stepToolTurn("prev");
+      } else if (event.key === "e") {
+        event.preventDefault();
+        toggleAllToolBlocks();
       } else if (event.key === "?") {
         event.preventDefault();
         setShortcutsOpen((prev) => !prev);
@@ -445,7 +477,16 @@ export function ChatApp() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [searchOpen, shortcutsOpen, focusedTurn, writing, handleStop, stepTurn]);
+  }, [
+    searchOpen,
+    shortcutsOpen,
+    focusedTurn,
+    writing,
+    handleStop,
+    stepTurn,
+    stepToolTurn,
+    toggleAllToolBlocks,
+  ]);
 
   const liveTurn = useMemo(
     () => (state?.turn?.active ? extractLiveTurnView(state.turn) : null),
@@ -521,38 +562,41 @@ export function ChatApp() {
 
   return (
     <TooltipProvider>
-      <div className="flex h-dvh flex-col overflow-x-hidden bg-background text-foreground">
-        <ChatHeader
-          connectionState={connectionState}
-          connectionTitle={connectionTitle}
-          hasTurns={completedTurns.length > 0}
-          isLive={isLive}
-          isMock={client.isMock}
-          mode={mode}
-          onCycleTheme={cycleTheme}
-          onExportMarkdown={handleExportMarkdown}
-          onFocusTerminal={() => void handleFocusTerminal()}
-          onTogglePalette={() => setPaletteOpen((prev) => !prev)}
-          onToggleSearch={() => {
-            setSearchOpen((prev) => {
-              const next = !prev;
-              if (next) {
-                requestAnimationFrame(() => searchInputRef.current?.focus());
-              } else {
-                setSearchQuery("");
-              }
-              return next;
-            });
-          }}
-          onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
-          paletteOpen={paletteOpen}
-          searchOpen={searchOpen}
-          session={state?.session}
-          shortcutsOpen={shortcutsOpen}
-          statusText={statusText}
-          uncertain={uncertain}
-          unreadCount={unreadCount}
-        />
+      <ToolBlockControlContext.Provider value={toolControl}>
+        <div className="flex h-dvh flex-col overflow-x-hidden bg-background text-foreground">
+          <ChatHeader
+            connectionState={connectionState}
+            connectionTitle={connectionTitle}
+            hasTurns={completedTurns.length > 0}
+            isLive={isLive}
+            isMock={client.isMock}
+            mode={mode}
+            onCycleTheme={cycleTheme}
+            onExportMarkdown={handleExportMarkdown}
+            onFocusTerminal={() => void handleFocusTerminal()}
+            onTogglePalette={() => setPaletteOpen((prev) => !prev)}
+            onToggleSearch={() => {
+              setSearchOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  requestAnimationFrame(() => searchInputRef.current?.focus());
+                } else {
+                  setSearchQuery("");
+                }
+                return next;
+              });
+            }}
+            onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
+            onToggleToolsExpanded={toggleAllToolBlocks}
+            paletteOpen={paletteOpen}
+            searchOpen={searchOpen}
+            session={state?.session}
+            shortcutsOpen={shortcutsOpen}
+            statusText={statusText}
+            toolsExpanded={Boolean(toolControl.expanded)}
+            uncertain={uncertain}
+            unreadCount={unreadCount}
+          />
 
         {searchOpen && (
           <TranscriptSearchBar
@@ -660,21 +704,25 @@ export function ChatApp() {
           onExportMarkdown={handleExportMarkdown}
           onFocusTerminal={() => void handleFocusTerminal()}
           onJumpToBottom={handleJumpToBottom}
+          onNextToolTurn={() => stepToolTurn("next")}
           onOpenSearch={() => {
             setSearchOpen(true);
             requestAnimationFrame(() => searchInputRef.current?.focus());
           }}
           onStopTurn={handleStop}
           onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
+          onToggleToolsExpanded={toggleAllToolBlocks}
           open={paletteOpen}
           themeLabel={mode}
+          toolsExpanded={Boolean(toolControl.expanded)}
         />
 
         <ShortcutsDialog
           onClose={() => setShortcutsOpen(false)}
           open={shortcutsOpen}
         />
-      </div>
+        </div>
+      </ToolBlockControlContext.Provider>
     </TooltipProvider>
   );
 }

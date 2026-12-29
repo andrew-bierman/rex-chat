@@ -13,6 +13,7 @@ import {
 import { ChevronDownIcon, FileDiffIcon, UnfoldVerticalIcon } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { CopyButton } from "./CopyButton";
+import { useGlobalToolExpand } from "./tool-block-state";
 
 function DiffLineRow({ line }: { line: DiffLine }) {
   const rowBg =
@@ -65,11 +66,13 @@ export const DiffView = memo(function DiffView({ tool }: { tool: ToolContent }) 
 
   const title = tool.path ? `${tool.type} · ${tool.path}` : `Tool ${tool.type}`;
   const defaultOpen = hasContent && diff.lines.length <= 120;
+  const [open, setOpen] = useGlobalToolExpand(defaultOpen);
 
   return (
     <Collapsible
       className="rat-glass-surface group not-prose w-full overflow-hidden rounded-lg border"
-      defaultOpen={defaultOpen}
+      onOpenChange={setOpen}
+      open={open}
     >
       <div className="flex items-center justify-between gap-2 px-3 py-2">
         <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer">

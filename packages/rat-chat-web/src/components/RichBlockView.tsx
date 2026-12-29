@@ -5,11 +5,29 @@ import {
   ReasoningContent,
   ReasoningTrigger,
 } from "@/components/ai-elements/reasoning";
-import { CheckIcon, CopyIcon, FileCode2Icon, Link2Icon } from "lucide-react";
-import { memo, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  CopyIcon,
+  FileCode2Icon,
+  Link2Icon,
+  TerminalSquareIcon,
+} from "lucide-react";
+import { memo, useMemo, useState } from "react";
 import { CopyButton } from "./CopyButton";
 import { DiffView } from "./DiffView";
 import { MarkdownMessage } from "./MarkdownMessage";
+import {
+  shouldAutoCollapseTool,
+  summarizeToolText,
+  useGlobalToolExpand,
+} from "./tool-block-state";
 
 function CopyableUriPill({ label, uri }: { label?: string; uri?: string }) {
   const [copied, setCopied] = useState(false);
@@ -52,6 +70,57 @@ export function ToolContentDiff({ tool }: { tool: ToolContent }) {
   return <DiffView tool={tool} />;
 }
 
+const ToolOutputBlock = memo(function ToolOutputBlock({
+  text,
+  isStreaming,
+}: {
+  text: string;
+  isStreaming: boolean;
+}) {
+  const summary = useMemo(() => summarizeToolText(text), [text]);
+  const defaultOpen = !shouldAutoCollapseTool(summary.lineCount, isStreaming);
+  const [open, setOpen] = useGlobalToolExpand(defaultOpen);
+
+  return (
+    <Collapsible
+      className="rat-glass-surface group/tool not-prose w-full overflow-hidden rounded-lg border"
+      onOpenChange={setOpen}
+      open={open}
+    >
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+        <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer">
+          <TerminalSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="text-xs font-medium text-foreground">Tool output</span>
+          <Badge
+            className="rounded px-1.5 py-0 font-mono text-[10px] font-normal"
+            variant="secondary"
+          >
+            {summary.lineCount} {summary.lineCount === 1 ? "line" : "lines"}
+          </Badge>
+          <Badge
+            className="hidden sm:inline-flex rounded px-1.5 py-0 font-mono text-[10px] font-normal"
+            variant="outline"
+          >
+            {summary.formattedSize}
+          </Badge>
+          {!open && summary.preview && (
+            <span className="hidden md:inline truncate font-mono text-[11px] text-muted-foreground">
+              {summary.preview}
+            </span>
+          )}
+          <ChevronDownIcon className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/tool:rotate-180" />
+        </CollapsibleTrigger>
+        <CopyButton label="Copy tool output" text={text} />
+      </div>
+      <CollapsibleContent className="border-t border-border/60 bg-background/40">
+        <pre className="max-h-96 overflow-auto p-3 font-mono text-xs text-foreground">
+          {text}
+        </pre>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+});
+
 export const RichBlockView = memo(function RichBlockView({
   entry,
   isStreaming = false,
@@ -82,18 +151,7 @@ export const RichBlockView = memo(function RichBlockView({
       );
     }
     if (entry.source === "tool") {
-      return (
-        <div className="rat-glass-surface group/pre relative rounded-md">
-          <CopyButton
-            className="absolute right-1.5 top-1.5 opacity-100 sm:opacity-0 sm:group-hover/pre:opacity-100 focus-visible:opacity-100 transition-opacity"
-            label="Copy tool output"
-            text={block.text}
-          />
-          <pre className="overflow-x-auto p-3 pr-9 font-mono text-xs text-foreground">
-            {block.text}
-          </pre>
-        </div>
-      );
+      return <ToolOutputBlock isStreaming={isStreaming} text={block.text} />;
     }
     return <MarkdownMessage text={block.text} />;
   }

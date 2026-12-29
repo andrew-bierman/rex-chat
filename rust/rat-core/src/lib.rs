@@ -339,8 +339,13 @@ fn append(file: &mut File, fields: &[&str]) -> Result<(), Failure> {
     if fields.iter().any(|field| field.contains('\0')) {
         return Err(Failure::InvalidField);
     }
-    let record = fields.join("\0") + "\0";
-    file.write_all(record.as_bytes())?;
+    let total_len: usize = fields.iter().map(|field| field.len() + 1).sum();
+    let mut record = Vec::with_capacity(total_len);
+    for field in fields {
+        record.extend_from_slice(field.as_bytes());
+        record.push(0);
+    }
+    file.write_all(&record)?;
     file.sync_data()?;
     Ok(())
 }

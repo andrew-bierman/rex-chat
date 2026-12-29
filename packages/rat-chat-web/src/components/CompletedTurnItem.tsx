@@ -1,9 +1,11 @@
 import type { CompletedTurn, RichEntry } from "@/api/types";
 import { Message, MessageActions, MessageContent } from "@/components/ai-elements/message";
-import { memo } from "react";
+import { Badge } from "@/components/ui/badge";
+import { memo, useMemo } from "react";
 import { CopyButton } from "./CopyButton";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { RichBlockView } from "./RichBlockView";
+import { summarizeTurnMetrics } from "./tool-block-state";
 
 function extractRichEntriesText(entries: RichEntry[] | undefined, includeThoughts: boolean): string {
   if (!entries?.length) return "";
@@ -41,6 +43,7 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
   const hasReply = Boolean(turn.reply || (turn.content?.reply?.length ?? 0) > 0);
   const userCopyText = hasPrompt ? extractTurnCopyText(turn, "user") : "";
   const assistantCopyText = hasReply ? extractTurnCopyText(turn, "assistant") : "";
+  const metrics = useMemo(() => summarizeTurnMetrics(turn), [turn]);
 
   return (
     <div
@@ -49,6 +52,34 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
       }`}
       data-turn-index={index}
     >
+      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+        <Badge
+          className="rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+          variant="outline"
+        >
+          #{index + 1}
+        </Badge>
+        {metrics.tools > 0 && (
+          <Badge className="rounded px-1.5 py-0 text-[10px] font-normal" variant="secondary">
+            {metrics.tools} {metrics.tools === 1 ? "tool" : "tools"}
+          </Badge>
+        )}
+        {metrics.diffs > 0 && (
+          <Badge className="rounded px-1.5 py-0 text-[10px] font-normal" variant="secondary">
+            {metrics.diffs} {metrics.diffs === 1 ? "diff" : "diffs"}
+          </Badge>
+        )}
+        {metrics.thoughts > 0 && (
+          <Badge className="rounded px-1.5 py-0 text-[10px] font-normal" variant="secondary">
+            {metrics.thoughts} {metrics.thoughts === 1 ? "thought" : "thoughts"}
+          </Badge>
+        )}
+        {metrics.attachments > 0 && (
+          <Badge className="rounded px-1.5 py-0 text-[10px] font-normal" variant="secondary">
+            {metrics.attachments} {metrics.attachments === 1 ? "attachment" : "attachments"}
+          </Badge>
+        )}
+      </div>
       {hasPrompt && (
         <Message from="user">
           <MessageContent className="rat-glass-surface rounded-[10px] px-2.5 py-2 sm:px-3.5 sm:py-2.5 break-words [overflow-wrap:anywhere]">
