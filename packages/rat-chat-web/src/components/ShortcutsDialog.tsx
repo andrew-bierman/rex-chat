@@ -10,6 +10,7 @@ const SHORTCUTS: Array<{ keys: string; description: string }> = [
   { keys: "Alt+↓ / Alt+↑", description: "Next / previous turn (anywhere)" },
   { keys: "End / ⌘↓", description: "Jump to bottom & clear unread" },
   { keys: "⌘⇧C / Ctrl+Shift+C", description: "Copy latest assistant reply" },
+  { keys: "↑ / ↓ (composer)", description: "Navigate prompt history" },
   { keys: "Esc", description: "Close search/help or stop active turn" },
   { keys: "?", description: "Toggle this shortcuts panel" },
 ];

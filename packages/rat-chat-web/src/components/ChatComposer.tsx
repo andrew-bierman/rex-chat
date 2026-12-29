@@ -33,6 +33,7 @@ import {
   useState,
 } from "react";
 import { canSendPrompt, canStopTurn, isTrustedClick } from "./chat-state";
+import { canStepHistoryFromTextarea } from "./prompt-history";
 
 export interface ChatComposerProps {
   state: ChatState | null;
@@ -47,6 +48,7 @@ export interface ChatComposerProps {
   onNotice: (message: string) => void;
   onSend: () => void;
   onStop: () => void;
+  onStepHistory?: (direction: "up" | "down") => boolean;
 }
 
 export function ChatComposer({
@@ -62,6 +64,7 @@ export function ChatComposer({
   onNotice,
   onSend,
   onStop,
+  onStepHistory,
 }: ChatComposerProps) {
   const [referenceInput, setReferenceInput] = useState("");
   const [showRefInput, setShowRefInput] = useState(false);
@@ -148,6 +151,31 @@ export function ChatComposer({
       event.preventDefault();
       if (isTrustedClick(event.nativeEvent) && sendEnabled) {
         onSend();
+      }
+      return;
+    }
+
+    if (
+      onStepHistory &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.nativeEvent.isComposing &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      const direction = event.key === "ArrowUp" ? "up" : "down";
+      const el = event.currentTarget;
+      const start = el.selectionStart ?? 0;
+      const end = el.selectionEnd ?? 0;
+      if (canStepHistoryFromTextarea(el.value, start, end, direction)) {
+        if (onStepHistory(direction)) {
+          event.preventDefault();
+          requestAnimationFrame(() => {
+            const len = el.value.length;
+            el.setSelectionRange(len, len);
+          });
+        }
       }
     }
   };
