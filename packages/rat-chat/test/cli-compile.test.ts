@@ -87,6 +87,36 @@ describe("compiled dist/rat-chat binary", () => {
     }
   });
 
+  test("dist/rat-chat serve shuts down cleanly on SIGHUP", async () => {
+    mockOwner = await startMockOwner();
+    const proc = Bun.spawn([BINARY_PATH, "serve", mockOwner.stateDir], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    try {
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let line = "";
+      while (!line.includes("\n")) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        line += decoder.decode(value, { stream: true });
+      }
+      reader.releaseLock();
+
+      const info = JSON.parse(line.trim()) as { port: number };
+      expect(info.port).toBeGreaterThan(0);
+
+      proc.kill("SIGHUP");
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(129);
+    } finally {
+      proc.kill("SIGKILL");
+      await proc.exited;
+    }
+  });
+
   test("parseCliArgs supports setup and findPixelPackageDir respects PIXEL_PACKAGE_DIR and XDG_DATA_HOME", () => {
     expect(parseCliArgs(["setup"]).command).toBe("setup");
 
