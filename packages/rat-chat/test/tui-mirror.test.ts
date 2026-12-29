@@ -44,6 +44,18 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     expect(stripAnsi("a\x1b]0;title\x1b\\b\x1b[31mc\x1b[0m")).toBe("abc");
   });
 
+  test("stripAnsi handles truncated strings, CSI, charset designations, and 2-byte escapes", () => {
+    expect(stripAnsi("a\x1b[31")).toBe("a");
+    expect(stripAnsi("a\x1b[?25")).toBe("a");
+    expect(stripAnsi("a\x1b]0;unterminated")).toBe("a");
+    expect(stripAnsi("a\x1bPq#0;2;0;0;0")).toBe("a");
+    expect(stripAnsi("a\x1b_Gf=100;AAAA")).toBe("a");
+    expect(stripAnsi("a\x1b(Bb\x1b7c\x1b=d\x1bce\x1bfz")).toBe("abcdez");
+    expect(stripAnsi("a\x1b")).toBe("a");
+    // Only ST or BEL ends a string; other escapes inside its payload are not text.
+    expect(stripAnsi("a\x1b]0;t\x1bmock\x07b")).toBe("ab");
+  });
+
   test("parseCliArgs parses mirror subcommand flags", () => {
     const parsed = parseCliArgs([
       "mirror",
