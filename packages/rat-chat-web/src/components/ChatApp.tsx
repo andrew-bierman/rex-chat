@@ -27,15 +27,19 @@ import {
 } from "@/components/ai-elements/tool";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   MessageSquareIcon,
   MonitorIcon,
   MoonIcon,
+  SearchIcon,
   SunIcon,
   TerminalIcon,
+  XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   emptyStateCopy,
   extractLiveTurnView,
@@ -47,6 +51,36 @@ import { ChatComposer } from "./ChatComposer";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { PermissionOffers } from "./PermissionOffers";
 import { RichBlockView, ToolContentDiff } from "./RichBlockView";
+import { filterCompletedTurns } from "./transcript-search";
+
+type ConnectionState = "connecting" | "live" | "reconnecting";
+
+function ConversationKeyboardNavigator() {
+  const { scrollToBottom } = useStickToBottomContext();
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const inEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        Boolean(target?.isContentEditable);
+      if (inEditable) return;
+
+      if (
+        event.key === "End" ||
+        ((event.metaKey || event.ctrlKey) && event.key === "ArrowDown")
+      ) {
+        event.preventDefault();
+        void scrollToBottom();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [scrollToBottom]);
+
+  return null;
+}
 
 type ThemeMode = "system" | "light" | "dark";
 
@@ -93,7 +127,13 @@ export function ChatApp() {
   const [awaitingSend, setAwaitingSend] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const [localNotice, setLocalNotice] = useState("");
+  const [connectionState, setConnectionState] = useState<ConnectionState>(
+    client.isMock ? "live" : "connecting",
+  );
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
 
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const stateRef = useRef<ChatState | null>(null);
   const completedRef = useRef<CompletedTurn[]>([]);
   // The revision at which the server accepted the send we are waiting on.
@@ -134,10 +174,14 @@ export function ChatApp() {
     void client
       .getState()
       .then((initial) => {
-        if (active) applyIncomingState(initial);
+        if (active) {
+          setConnectionState("live");
+          applyIncomingState(initial);
+        }
       })
       .catch((err) => {
         if (active) {
+          setConnectionState("reconnecting");
           setLocalNotice(
             err instanceof Error ? err.message : "Failed to load chat state.",
           );
@@ -147,6 +191,7 @@ export function ChatApp() {
     const unsubscribe = client.subscribe(
       (next) => {
         if (active) {
+          setConnectionState("live");
           // An unconfirmed action keeps its explanation while it blocks input.
           if (!uncertainRef.current) setLocalNotice("");
           applyIncomingState(next);
@@ -158,6 +203,7 @@ export function ChatApp() {
         // is updating. The next stream message clears it. An existing notice
         // (for example an unconfirmed action) is more specific, so keep it.
         if (active) {
+          setConnectionState("reconnecting");
           setLocalNotice((prev) => prev || err.message);
         }
       },
@@ -168,6 +214,22 @@ export function ChatApp() {
       unsubscribe();
     };
   }, [client, applyIncomingState]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+      } else if (event.key === "Escape" && searchOpen) {
+        event.preventDefault();
+        setSearchOpen(false);
+        setSearchQuery("");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [searchOpen]);
 
   const runMutation = useCallback(
     async (
@@ -260,11 +322,22 @@ export function ChatApp() {
     [state?.turn],
   );
 
+  const visibleTurns = useMemo(
+    () => filterCompletedTurns(completedTurns, searchQuery),
+    [completedTurns, searchQuery],
+  );
+
   const emptyCopy = emptyStateCopy(state !== null, localNotice);
   const statusText = uncertain
     ? localNotice
     : localNotice || state?.status || "Connecting…";
   const isLive = Boolean(state?.turn?.active || awaitingSend);
+  const connectionTitle =
+    connectionState === "live"
+      ? "Live stream connected"
+      : connectionState === "connecting"
+        ? "Connecting to live stream…"
+        : "Reconnecting to live stream…";
 
   return (
     <TooltipProvider>
@@ -272,7 +345,15 @@ export function ChatApp() {
         {/* Compact macOS Liquid Glass Title / Status Header */}
         <header className="rat-glass-surface sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between border-x-0 border-t-0 px-2.5 sm:px-3.5">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="inline-block size-2 rounded-full bg-primary shrink-0" />
+            <span
+              aria-label={connectionTitle}
+              className={`inline-block size-2 rounded-full shrink-0 ${
+                connectionState === "live"
+                  ? "bg-emerald-500"
+                  : "bg-amber-500 animate-pulse"
+              }`}
+              title={connectionTitle}
+            />
             <h1 className="truncate text-xs font-semibold tracking-tight">
               Rex Chat
             </h1>
@@ -305,6 +386,28 @@ export function ChatApp() {
               {isLive ? <Shimmer duration={1.4}>{statusText}</Shimmer> : statusText}
             </Badge>
             <Button
+              aria-label="Search transcript (Ctrl/Cmd+K)"
+              aria-pressed={searchOpen}
+              className="size-8 sm:size-7 rounded-md"
+              onClick={() => {
+                setSearchOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    requestAnimationFrame(() => searchInputRef.current?.focus());
+                  } else {
+                    setSearchQuery("");
+                  }
+                  return next;
+                });
+              }}
+              size="icon"
+              title="Search transcript (⌘K / Ctrl+K)"
+              type="button"
+              variant={searchOpen ? "secondary" : "ghost"}
+            >
+              <SearchIcon className="size-3.5" />
+            </Button>
+            <Button
               aria-label="Focus original terminal"
               className="size-8 sm:size-7 rounded-md"
               onClick={() => void handleFocusTerminal()}
@@ -335,8 +438,43 @@ export function ChatApp() {
           </div>
         </header>
 
+        {searchOpen && (
+          <div className="rat-glass-surface z-10 border-x-0 border-t-0 px-2.5 py-1.5 sm:px-3.5">
+            <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
+              <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+              <Input
+                aria-label="Filter transcript turns"
+                className="h-7 flex-1 border-0 bg-transparent px-1 text-xs shadow-none focus-visible:ring-0"
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter turns by prompt, reply, file, or diff…"
+                ref={searchInputRef}
+                value={searchQuery}
+              />
+              {searchQuery.trim() && (
+                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                  {visibleTurns.length}/{completedTurns.length}
+                </span>
+              )}
+              <Button
+                aria-label="Close transcript search"
+                className="size-6 rounded-md"
+                onClick={() => {
+                  setSearchOpen(false);
+                  setSearchQuery("");
+                }}
+                size="icon"
+                type="button"
+                variant="ghost"
+              >
+                <XIcon className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+        )}
+
         {/* Scrollable Transcript */}
         <Conversation className="flex-1 min-h-0">
+          <ConversationKeyboardNavigator />
           <ConversationContent className="mx-auto w-full max-w-3xl gap-3 px-2 py-3 sm:gap-5 sm:px-4 sm:py-5">
             {completedTurns.length === 0 &&
               !state?.pending &&
@@ -348,7 +486,17 @@ export function ChatApp() {
                 />
               )}
 
-            {completedTurns.map((turn, idx) => (
+            {searchQuery.trim() &&
+              completedTurns.length > 0 &&
+              visibleTurns.length === 0 && (
+                <ConversationEmptyState
+                  description={`No turns matched "${searchQuery.trim()}".`}
+                  icon={<SearchIcon className="size-6 opacity-60" />}
+                  title="No matching turns"
+                />
+              )}
+
+            {visibleTurns.map(({ turn, index: idx }) => (
               <div className="flex flex-col gap-3 sm:gap-4" key={`turn-${idx}`}>
                 {(turn.prompt || (turn.content?.prompt?.length ?? 0) > 0) && (
                   <Message from="user">
