@@ -1,3 +1,6 @@
+import type { ResolvedAsset } from "./assets";
+import { timingSafeEqualStr } from "./service-auth";
+
 /**
  * Parses the request URL, or returns null when the client sent a Host header
  * that does not form one. Bun derives `req.url` from Host, so parsing can throw
@@ -83,4 +86,211 @@ export async function readJsonBody(req: Request, maxBytes: number): Promise<Reco
     throw new Error("Expected JSON object.");
   }
   return parsed as Record<string, unknown>;
+}
+
+export function isBridgeApiAuthorized(
+  req: Request,
+  url: URL,
+  token: string,
+  allowQueryToken: boolean,
+): { ok: true } | { ok: false; status: 401 | 403; error: string } {
+  const headerToken = req.headers.get("x-rat-token");
+  const panelHeader = req.headers.get("x-rat-panel");
+  const queryToken = allowQueryToken ? url.searchParams.get("token") : null;
+  const cookies = parseCookies(req.headers.get("cookie"));
+  const cookieToken = cookies.rat_panel ?? null;
+
+  if (allowQueryToken && queryToken !== null) {
+    if (!timingSafeEqualStr(queryToken, token)) {
+      return { ok: false, status: 401, error: "Invalid token." };
+    }
+    return { ok: true };
+  }
+
+  const tokenCandidate = headerToken ?? cookieToken;
+  if (!tokenCandidate || !timingSafeEqualStr(tokenCandidate, token)) {
+    return { ok: false, status: 401, error: "Missing or invalid X-Rat-Token." };
+  }
+  if (!allowQueryToken && panelHeader !== "1") {
+    return { ok: false, status: 403, error: "Missing X-Rat-Panel header." };
+  }
+  return { ok: true };
+}
+
+export function serveBridgeAsset(
+  req: Request,
+  pathname: string,
+  url: URL,
+  token: string,
+  resolveAsset: (requestPath: string) => ResolvedAsset | null,
+): Response {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+    });
+  }
+
+  if (pathname === "/favicon.ico") {
+    return new Response(null, {
+      status: 204,
+      headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+    });
+  }
+
+  if (pathname === "/") {
+    const queryToken = url.searchParams.get("token");
+    const headerToken = req.headers.get("x-rat-token");
+    const cookies = parseCookies(req.headers.get("cookie"));
+    const cookieToken = cookies.rat_panel ?? null;
+    const provided = queryToken ?? headerToken ?? cookieToken;
+    if (!provided || !timingSafeEqualStr(provided, token)) {
+      return new Response("Unauthorized", {
+        status: 401,
+        headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+      });
+    }
+    const asset = resolveAsset("/");
+    if (!asset) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+      });
+    }
+    const headers = securityHeaders(
+      {
+        "Content-Type": asset.mime,
+        "Set-Cookie": `rat_panel=${token}; Path=/; HttpOnly; SameSite=Strict`,
+      },
+      BRIDGE_CSP_HEADER,
+    );
+    return new Response(req.method === "HEAD" ? null : (asset.body as BodyInit), { status: 200, headers });
+  }
+
+  const asset = resolveAsset(pathname);
+  if (!asset) {
+    return new Response("Not Found", {
+      status: 404,
+      headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+    });
+  }
+  return new Response(req.method === "HEAD" ? null : (asset.body as BodyInit), {
+    status: 200,
+    headers: securityHeaders({ "Content-Type": asset.mime }, BRIDGE_CSP_HEADER),
+  });
+}
+
+export interface BridgeSseOptions<T> {
+  keepaliveMs: number;
+  sync: () => Promise<void>;
+  getSnapshot: () => T;
+  getSignature: (snap: T) => string;
+  getPollMs: (snap: T) => number;
+  subscribe: (fn: () => void) => () => void;
+}
+
+export function createBridgeSseResponse<T>(req: Request, options: BridgeSseOptions<T>): Response {
+  let closed = false;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  let wakeResolve: (() => void) | null = null;
+  let unsubscribe: (() => void) | null = null;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (pollTimer) clearTimeout(pollTimer);
+    if (keepaliveTimer) clearInterval(keepaliveTimer);
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
+    if (wakeResolve) {
+      wakeResolve();
+      wakeResolve = null;
+    }
+  };
+
+  const onNotify = () => {
+    if (wakeResolve) {
+      wakeResolve();
+      wakeResolve = null;
+    }
+  };
+
+  unsubscribe = options.subscribe(onNotify);
+  req.signal.addEventListener("abort", cleanup);
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      let lastSig = "";
+
+      const pushSnapshot = () => {
+        if (closed || !canPushSnapshot(streamController)) return;
+        const snap = options.getSnapshot();
+        const sig = options.getSignature(snap);
+        if (sig !== lastSig) {
+          lastSig = sig;
+          streamController.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
+        }
+      };
+
+      keepaliveTimer = setInterval(() => {
+        if (closed) return;
+        try {
+          streamController.enqueue(encoder.encode(": keepalive\n\n"));
+        } catch {
+          cleanup();
+        }
+      }, options.keepaliveMs);
+
+      const loop = async () => {
+        while (!closed) {
+          try {
+            await options.sync();
+          } catch {
+            // Keep the stream alive across transient poll failures.
+          }
+          pushSnapshot();
+          if (closed) break;
+          const delay = options.getPollMs(options.getSnapshot());
+          await new Promise<void>((resolve) => {
+            wakeResolve = resolve;
+            pollTimer = setTimeout(() => {
+              wakeResolve = null;
+              resolve();
+            }, delay);
+          });
+          if (pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+          }
+        }
+      };
+
+      void loop().catch(() => {
+        cleanup();
+        try {
+          streamController.close();
+        } catch {
+          // ignore
+        }
+      });
+    },
+    cancel() {
+      cleanup();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: securityHeaders(
+      {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        Connection: "keep-alive",
+      },
+      BRIDGE_CSP_HEADER,
+    ),
+  });
 }
