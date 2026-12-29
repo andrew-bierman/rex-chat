@@ -333,4 +333,20 @@ describe("compiled dist/rat-chat binary", () => {
     expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "1e2"])).toThrow("Invalid port: 1e2");
     expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "0x10"])).toThrow("Invalid port: 0x10");
   });
+
+  test("hasSavedSession requires both launch.json and journal", async () => {
+    const { hasSavedSession } = await import("../src/cli");
+    const cacheBase = path.join(os.homedir(), ".cache", "rex-pixel", "tmp");
+    fs.mkdirSync(cacheBase, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(cacheBase, "rat-chat-saved-"));
+    try {
+      expect(hasSavedSession(dir)).toBe(false);
+      fs.writeFileSync(path.join(dir, "launch.json"), "{}\n");
+      expect(hasSavedSession(dir)).toBe(false);
+      fs.writeFileSync(path.join(dir, "journal"), "");
+      expect(hasSavedSession(dir)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

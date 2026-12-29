@@ -106,8 +106,12 @@ export function loadCustomPresets(customFile: string): PresetConfig[] {
       // is left as written, so one missing agent does not stop the service.
       command: [findHostBinary(bin) ?? bin, ...args],
     };
-    if (typeof rec.default_cwd === "string" && rec.default_cwd.length > 0) {
-      if (rec.default_cwd.includes("\0")) {
+    if (rec.default_cwd !== undefined) {
+      if (
+        typeof rec.default_cwd !== "string" ||
+        !rec.default_cwd.trim() ||
+        rec.default_cwd.includes("\0")
+      ) {
         throw new Error(`Preset "${rec.id}" has invalid "default_cwd" in ${resolved}.`);
       }
       preset.default_cwd = expandHome(rec.default_cwd);
