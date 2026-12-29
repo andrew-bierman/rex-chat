@@ -107,6 +107,62 @@ export function stateSignature(snap: ChatStateSnapshot): string {
   return `${snap.revision}|${snap.status}|${snap.blocked}|${snap.pending ?? ""}|${snap.pending_files}|${snap.submission ?? ""}|${snap.history.length}|${turnKey}|${offerKey}`;
 }
 
+export type DeltaTurnSnapshot = Omit<TurnSnapshot, "events"> & {
+  events: TurnSnapshot["events"] | null;
+};
+
+export interface ChatStateDeltaSnapshot extends Omit<ChatStateSnapshot, "turn"> {
+  history_from: number;
+  turn: DeltaTurnSnapshot | null;
+}
+
+/**
+ * Formats a sequence of ChatStateSnapshots into incremental SSE payloads:
+ * - First frame sends full history (`history_from: 0`) and full turn events.
+ * - Subsequent frames send only newly appended history turns (`history_from: prevLen`),
+ *   and elide `turn.events` (`null`) when `(turn.id, turn.cursor, turn.events?.length)` is unchanged.
+ */
+export function createChatStateDeltaFormatter(): (snap: ChatStateSnapshot) => ChatStateDeltaSnapshot {
+  let initialized = false;
+  let sentHistoryLen = 0;
+  let sentTurnKey: string | null = null;
+
+  return (snap: ChatStateSnapshot): ChatStateDeltaSnapshot => {
+    if (!initialized) {
+      initialized = true;
+      sentHistoryLen = snap.history.length;
+      sentTurnKey = snap.turn
+        ? `${snap.turn.id}:${snap.turn.cursor}:${snap.turn.events?.length ?? 0}`
+        : null;
+      return {
+        ...snap,
+        history_from: 0,
+      };
+    }
+
+    const historyFrom = snap.history.length >= sentHistoryLen ? sentHistoryLen : 0;
+    const deltaHistory = historyFrom === snap.history.length ? [] : snap.history.slice(historyFrom);
+    sentHistoryLen = snap.history.length;
+
+    const nextTurnKey = snap.turn
+      ? `${snap.turn.id}:${snap.turn.cursor}:${snap.turn.events?.length ?? 0}`
+      : null;
+
+    let deltaTurn: DeltaTurnSnapshot | null = snap.turn;
+    if (snap.turn && nextTurnKey !== null && nextTurnKey === sentTurnKey) {
+      deltaTurn = { ...snap.turn, events: null };
+    }
+    sentTurnKey = nextTurnKey;
+
+    return {
+      ...snap,
+      history: deltaHistory,
+      history_from: historyFrom,
+      turn: deltaTurn,
+    };
+  };
+}
+
 export function truncatePreview(text: string, maxLen = 120): string {
   const compact = text.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLen) return compact;
