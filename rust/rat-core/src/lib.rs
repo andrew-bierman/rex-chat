@@ -116,6 +116,7 @@ impl<A: Acp> Session<A> {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
+        let guard = UncommittedFile(path);
         journal.try_lock().map_err(io::Error::from)?;
         let acp_id = agent.new_session()?;
         if acp_id.is_empty() {
@@ -123,6 +124,7 @@ impl<A: Acp> Session<A> {
         }
         let [host, session, pane] = origin.fields();
         append(&mut journal, &[FORMAT, host, session, pane, &acp_id])?;
+        std::mem::forget(guard);
         Ok(Self {
             agent,
             journal,
@@ -154,10 +156,12 @@ impl<A: Acp> Session<A> {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
+        let guard = UncommittedFile(path);
         journal.try_lock().map_err(io::Error::from)?;
         agent.restore_exact(&acp_id)?;
         let [host, session, pane] = origin.fields();
         append(&mut journal, &[FORMAT, host, session, pane, &acp_id])?;
+        std::mem::forget(guard);
         Ok(Self {
             agent,
             journal,
@@ -312,6 +316,14 @@ impl<A: Acp> Session<A> {
         } else {
             Ok(())
         }
+    }
+}
+
+struct UncommittedFile<'a>(&'a Path);
+
+impl Drop for UncommittedFile<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
     }
 }
 
