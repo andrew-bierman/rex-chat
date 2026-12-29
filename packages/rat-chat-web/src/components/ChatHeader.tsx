@@ -2,6 +2,8 @@ import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  CommandIcon,
+  DownloadIcon,
   KeyboardIcon,
   MonitorIcon,
   MoonIcon,
@@ -23,9 +25,13 @@ export interface ChatHeaderProps {
   uncertain: boolean;
   unreadCount: number;
   searchOpen: boolean;
+  paletteOpen: boolean;
   shortcutsOpen: boolean;
+  hasTurns: boolean;
   mode: ThemeMode;
   onToggleSearch: () => void;
+  onTogglePalette: () => void;
+  onExportMarkdown: () => void;
   onToggleShortcuts: () => void;
   onFocusTerminal: () => void;
   onCycleTheme: () => void;
@@ -41,9 +47,13 @@ export function ChatHeader({
   uncertain,
   unreadCount,
   searchOpen,
+  paletteOpen,
   shortcutsOpen,
+  hasTurns,
   mode,
   onToggleSearch,
+  onTogglePalette,
+  onExportMarkdown,
   onToggleShortcuts,
   onFocusTerminal,
   onCycleTheme,
@@ -110,6 +120,30 @@ export function ChatHeader({
           variant={searchOpen ? "secondary" : "ghost"}
         >
           <SearchIcon className="size-3.5" />
+        </Button>
+        <Button
+          aria-label="Command palette (Ctrl/Cmd+Shift+P)"
+          aria-pressed={paletteOpen}
+          className="hidden sm:inline-flex size-7 rounded-md"
+          onClick={onTogglePalette}
+          size="icon"
+          title="Command palette (⌘⇧P / Ctrl+Shift+P)"
+          type="button"
+          variant={paletteOpen ? "secondary" : "ghost"}
+        >
+          <CommandIcon className="size-3.5" />
+        </Button>
+        <Button
+          aria-label="Export transcript as Markdown"
+          className="size-8 sm:size-7 rounded-md"
+          disabled={!hasTurns}
+          onClick={onExportMarkdown}
+          size="icon"
+          title="Export transcript as Markdown (.md)"
+          type="button"
+          variant="ghost"
+        >
+          <DownloadIcon className="size-3.5" />
         </Button>
         <Button
           aria-label="Keyboard shortcuts (?)"
