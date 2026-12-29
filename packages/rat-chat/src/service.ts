@@ -521,7 +521,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         listener = (event: HostSseEvent) => {
-          if (closed) return;
+          if (closed || !canPushSnapshot(controller)) return;
           try {
             controller.enqueue(
               encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
@@ -542,7 +542,11 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
           try {
             if (currentToken() !== streamToken) {
               cleanup();
-              controller.close();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
               return;
             }
             controller.enqueue(encoder.encode(": keepalive\n\n"));
@@ -609,7 +613,11 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
           const sig = stateSignature(snap);
           if (sig !== lastSig) {
             lastSig = sig;
-            controller.enqueue(encoder.encode(`event: state\ndata: ${JSON.stringify(snap)}\n\n`));
+            try {
+              controller.enqueue(encoder.encode(`event: state\ndata: ${JSON.stringify(snap)}\n\n`));
+            } catch {
+              cleanup();
+            }
           }
         };
 
@@ -737,6 +745,16 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         try {
           sessionId = decodeURIComponent(sessionMatch[1]);
         } catch {
+          return jsonResponse(400, { error: "Malformed session id." });
+        }
+        if (
+          !sessionId ||
+          sessionId === "." ||
+          sessionId === ".." ||
+          sessionId.includes("/") ||
+          sessionId.includes("\\") ||
+          sessionId.includes("\0")
+        ) {
           return jsonResponse(400, { error: "Malformed session id." });
         }
         const action = sessionMatch[2];

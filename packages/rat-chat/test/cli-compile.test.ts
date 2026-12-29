@@ -326,4 +326,9 @@ describe("compiled dist/rat-chat binary", () => {
     ]);
     expect(openParsed.originBlock).toBe("block:xyz");
   });
+
+  test("parseCliArgs rejects unexpected extra arguments for setup", async () => {
+    const { parseCliArgs } = await import("../src/cli");
+    expect(() => parseCliArgs(["setup", "--bogus"])).toThrow("Unexpected argument for setup: --bogus");
+  });
 });

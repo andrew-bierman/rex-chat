@@ -82,6 +82,9 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
 
   const cmd = mainArgs[0];
   if (cmd === "setup") {
+    if (mainArgs.length > 1) {
+      throw new Error(`Unexpected argument for setup: ${mainArgs[1]}`);
+    }
     return { command: "setup", ownerBin: "rat-rex-owner", transparent: false, port: 0, agentArgs: [] };
   }
   if (cmd !== "new" && cmd !== "open" && cmd !== "resume" && cmd !== "serve" && cmd !== "mirror") {
