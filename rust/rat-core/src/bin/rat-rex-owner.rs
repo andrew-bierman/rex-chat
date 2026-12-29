@@ -540,7 +540,11 @@ fn run() -> Result<()> {
     let operation = args.next().ok_or(USAGE)?;
     if operation == "create" {
         let agent = args.next().ok_or(USAGE)?;
-        if !Path::new(&agent).is_absolute() {
+        let agent_args: Vec<String> = args.collect();
+        if !Path::new(&agent).is_absolute()
+            || agent.contains('\0')
+            || agent_args.iter().any(|arg| arg.contains('\0'))
+        {
             return Err(USAGE.into());
         }
         return serve(
@@ -548,14 +552,20 @@ fn run() -> Result<()> {
             ServeMode::Create(Launch {
                 cwd: env::current_dir()?,
                 agent,
-                args: args.collect(),
+                args: agent_args,
             }),
         );
     }
     if operation == "attach" {
         let acp_id = args.next().ok_or(USAGE)?;
         let agent = args.next().ok_or(USAGE)?;
-        if acp_id.is_empty() || acp_id.contains('\0') || !Path::new(&agent).is_absolute() {
+        let agent_args: Vec<String> = args.collect();
+        if acp_id.is_empty()
+            || acp_id.contains('\0')
+            || !Path::new(&agent).is_absolute()
+            || agent.contains('\0')
+            || agent_args.iter().any(|arg| arg.contains('\0'))
+        {
             return Err(USAGE.into());
         }
         return serve(
@@ -565,7 +575,7 @@ fn run() -> Result<()> {
                 Launch {
                     cwd: env::current_dir()?,
                     agent,
-                    args: args.collect(),
+                    args: agent_args,
                 },
             ),
         );
@@ -746,5 +756,48 @@ mod tests {
         assert_eq!(paged["cursor"], 1);
         assert_eq!(paged["turns"].as_array().unwrap().len(), 1);
         assert_eq!(paged["more"], true);
+    }
+
+    #[test]
+    fn private_directory_enforces_absolute_dir_and_0700_permissions() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        assert!(private_directory(Path::new("relative/state"), true).is_err());
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rat-priv-{}-{stamp}", std::process::id()));
+        let state = root.join("state");
+        fs::create_dir_all(&root).unwrap();
+
+        // create=true creates a 0700 directory
+        private_directory(&state, true).unwrap();
+        assert_eq!(fs::symlink_metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Group/world-accessible directory is rejected
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_directory(&state, false).is_err());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Regular file and symlink are rejected
+        let file = root.join("file");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(private_directory(&file, false).is_err());
+
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        assert!(private_directory(&link, false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_request_rejects_empty_eof() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(read_request(&mut server).is_err());
     }
 }
