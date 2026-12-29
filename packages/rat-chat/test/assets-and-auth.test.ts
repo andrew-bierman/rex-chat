@@ -221,5 +221,21 @@ describe("http helpers & custom presets validation", () => {
       "utf8",
     );
     expect(() => loadCustomPresets(nulCmd)).toThrow(/non-empty string\[\] "command"/);
+
+    const badCwdType = path.join(dir, "bad-cwd-type.json");
+    fs.writeFileSync(
+      badCwdType,
+      JSON.stringify([{ id: "a", label: "A", command: ["/bin/echo"], default_cwd: 123 }]),
+      "utf8",
+    );
+    expect(() => loadCustomPresets(badCwdType)).toThrow(/invalid "default_cwd"/);
+
+    const blankCwd = path.join(dir, "blank-cwd.json");
+    fs.writeFileSync(
+      blankCwd,
+      JSON.stringify([{ id: "a", label: "A", command: ["/bin/echo"], default_cwd: "   " }]),
+      "utf8",
+    );
+    expect(() => loadCustomPresets(blankCwd)).toThrow(/invalid "default_cwd"/);
   });
 });

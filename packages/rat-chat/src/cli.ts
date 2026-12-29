@@ -448,6 +448,13 @@ async function spawnDetachedOwner(
   }
 }
 
+export function hasSavedSession(stateDir: string): boolean {
+  return (
+    fs.existsSync(path.join(stateDir, "launch.json")) &&
+    fs.existsSync(path.join(stateDir, "journal"))
+  );
+}
+
 async function ensureOwnerReady(
   owner: OwnerClient,
   ownerBin: string,
@@ -461,9 +468,7 @@ async function ensureOwnerReady(
   } catch (err) {
     // An owner that is only slow still holds its lock; starting another fails.
     if (err instanceof OwnerError && err.code === "timeout") throw err;
-    const canResume =
-      fs.existsSync(path.join(owner.stateDir, "launch.json")) &&
-      fs.existsSync(path.join(owner.stateDir, "journal"));
+    const canResume = hasSavedSession(owner.stateDir);
     if (!canResume && agentArgs.length === 0) {
       throw new Error(
         `No running rat-rex-owner at ${owner.socketPath}. Pass "-- <agent> ..." to start one.`,
@@ -490,13 +495,12 @@ async function ensureOwnerOpenOrResume(
       return;
     } catch (err) {
       if (err instanceof OwnerError && err.code === "timeout") throw err;
-      const launchPath = path.join(owner.stateDir, "launch.json");
-      if (!fs.existsSync(launchPath)) {
+      if (!hasSavedSession(owner.stateDir)) {
         throw err;
       }
     }
-  } else if (!fs.existsSync(path.join(owner.stateDir, "launch.json"))) {
-    throw new Error(`No saved session (launch.json) found at ${owner.stateDir}.`);
+  } else if (!hasSavedSession(owner.stateDir)) {
+    throw new Error(`No saved session (launch.json + journal) found at ${owner.stateDir}.`);
   }
 
   await spawnDetachedOwner(owner, ownerBin, ["resume"], originBlock);
