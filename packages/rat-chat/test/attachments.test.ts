@@ -85,6 +85,19 @@ describe("toOwnerAttachments", () => {
     });
   });
 
+  test("~/ still means the home directory when a base directory is given", () => {
+    const dir = tempDir();
+    // The same name exists under a literal "~" in the base directory, so a
+    // reference resolved there would be found. Nothing is written to the home directory.
+    const name = `.rat-att-test-${process.pid}-home.txt`;
+    fs.mkdirSync(path.join(dir, "~"));
+    fs.writeFileSync(path.join(dir, "~", name), "hello");
+    expect(toOwnerAttachments([{ type: "reference", path: `~/${name}` }], { baseDir: dir })).toEqual({
+      ok: false,
+      error: `File reference not found: ~/${name}`,
+    });
+  });
+
   test("names the path as typed when a relative reference cannot be used", () => {
     const dir = tempDir();
     fs.mkdirSync(path.join(dir, "src"));
