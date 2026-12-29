@@ -277,16 +277,6 @@ export function ChatApp() {
     }, resyncDelay(lastResyncAtRef.current, performance.now()));
   }, []);
 
-  useEffect(
-    () => () => {
-      if (resyncTimerRef.current !== null) {
-        clearTimeout(resyncTimerRef.current);
-        resyncTimerRef.current = null;
-      }
-    },
-    [],
-  );
-
   const applyIncomingState = useCallback(
     (incoming: ChatState, origin: ChatStateOrigin) => {
       const update = reconcileChatState(
@@ -334,6 +324,8 @@ export function ChatApp() {
 
   useEffect(() => {
     let active = true;
+    // Whether this subscription has delivered a frame yet.
+    let streamDelivered = false;
 
     void client
       .getState()
@@ -342,7 +334,11 @@ export function ChatApp() {
           setConnectionState("live");
           setRetrying(false);
           if (!uncertainRef.current) setLocalNotice("");
-          applyIncomingState(initial, "response");
+          // This state was requested after every earlier stream closed, so only
+          // a frame from this subscription can be newer at the same revision.
+          // Until one arrives it ranks like a frame, which keeps a retry useful
+          // while the stream is down.
+          applyIncomingState(initial, streamDelivered ? "response" : "stream");
         }
       })
       .catch((err) => {
@@ -358,6 +354,7 @@ export function ChatApp() {
     const unsubscribe = client.subscribe(
       (next) => {
         if (active) {
+          streamDelivered = true;
           setConnectionState("live");
           setRetrying(false);
           if (!uncertainRef.current) setLocalNotice("");
@@ -376,6 +373,12 @@ export function ChatApp() {
     return () => {
       active = false;
       unsubscribe();
+      // The stream is about to reopen, or the chat is closing. Either way a
+      // resync still waiting has nothing left to do.
+      if (resyncTimerRef.current !== null) {
+        clearTimeout(resyncTimerRef.current);
+        resyncTimerRef.current = null;
+      }
     };
   }, [client, applyIncomingState, reconnectSeq]);
 
