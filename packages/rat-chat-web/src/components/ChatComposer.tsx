@@ -1,6 +1,7 @@
 import {
   canAddAttachment,
   estimatePayloadBytes,
+  MAX_ATTACHMENTS,
   readImageAttachment,
   readTextAttachment,
   totalAttachmentBytes,
@@ -29,6 +30,8 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
+  useEffect,
+  useId,
   useRef,
   useState,
 } from "react";
@@ -49,6 +52,24 @@ export interface ChatComposerProps {
   onSend: () => void;
   onStop: () => void;
   onStepHistory?: (direction: "up" | "down") => boolean;
+  defaultShowRefInput?: boolean;
+}
+
+export function getComposerPlaceholder(state: ChatState | null): string {
+  if (state?.blocked) return "Session is blocked…";
+  if (state?.turn?.active) return "Agent is working…";
+  return "Ask Rat anything… (Enter to send, Shift+Enter for newline)";
+}
+
+export function formatAttachmentSummary(
+  attachments: Pick<DraftAttachment, "sizeBytes">[],
+): { text: string; ariaLabel: string } {
+  const kib = Math.ceil(totalAttachmentBytes(attachments) / 1024);
+  const count = attachments.length;
+  return {
+    text: `${count}/${MAX_ATTACHMENTS} · ${kib} KiB`,
+    ariaLabel: `${count} of ${MAX_ATTACHMENTS} attachments staged, ${kib} KiB`,
+  };
 }
 
 export function ChatComposer({
@@ -65,13 +86,22 @@ export function ChatComposer({
   onSend,
   onStop,
   onStepHistory,
+  defaultShowRefInput = false,
 }: ChatComposerProps) {
   const [referenceInput, setReferenceInput] = useState("");
-  const [showRefInput, setShowRefInput] = useState(false);
+  const [showRefInput, setShowRefInput] = useState(defaultShowRefInput);
   const [readingAttachments, setReadingAttachments] = useState(0);
+
+  const composerId = useId();
+  const refPanelId = `${composerId}-ref-panel`;
+  const promptHintId = `${composerId}-prompt-hint`;
+  const attachmentsStatusId = `${composerId}-attachments-status`;
 
   const textFileRef = useRef<HTMLInputElement>(null);
   const imageFileRef = useRef<HTMLInputElement>(null);
+  const refInputRef = useRef<HTMLInputElement>(null);
+  const refToggleRef = useRef<HTMLButtonElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const caps: Capabilities = state?.capabilities ?? {
     resourceLink: false,
@@ -80,6 +110,7 @@ export function ChatComposer({
   };
   const anyAttachmentCap = caps.resourceLink || caps.embeddedContext || caps.image;
   const controlsLocked = writing || awaitingSend || uncertain;
+  const isBusy = writing || awaitingSend || readingAttachments > 0;
   const sendEnabled = canSendPrompt({
     state,
     text,
@@ -92,6 +123,25 @@ export function ChatComposer({
   const isTurnActive = Boolean(state?.turn?.active);
   const stopEnabled = canStopTurn({ state, writing, uncertain });
 
+  useEffect(() => {
+    if (showRefInput && caps.resourceLink) {
+      refInputRef.current?.focus();
+    }
+  }, [showRefInput, caps.resourceLink]);
+
+  const closeRefInput = (restoreFocus: "toggle" | "textarea" = "toggle") => {
+    setShowRefInput(false);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (restoreFocus === "textarea") {
+          textareaRef.current?.focus();
+        } else {
+          refToggleRef.current?.focus();
+        }
+      });
+    }
+  };
+
   const stageAttachment = (item: DraftAttachment) => {
     const check = canAddAttachment(attachments, item.sizeBytes);
     if (!check.ok) {
@@ -102,8 +152,7 @@ export function ChatComposer({
     onAddAttachment(item);
   };
 
-  const handleStageReference = (event: MouseEvent<HTMLButtonElement>) => {
-    if (!isTrustedClick(event.nativeEvent) || controlsLocked) return;
+  const stageReferencePath = () => {
     const trimmed = referenceInput.trim();
     if (!trimmed) return;
     const payload = { type: "reference" as const, path: trimmed };
@@ -114,7 +163,27 @@ export function ChatComposer({
       payload,
     });
     setReferenceInput("");
-    setShowRefInput(false);
+    closeRefInput("textarea");
+  };
+
+  const handleStageReference = (event: MouseEvent<HTMLButtonElement>) => {
+    if (!isTrustedClick(event.nativeEvent) || controlsLocked) return;
+    stageReferencePath();
+  };
+
+  const handleReferenceKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopPropagation();
+      closeRefInput("toggle");
+      return;
+    }
+    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      if (!isTrustedClick(event.nativeEvent) || controlsLocked) return;
+      stageReferencePath();
+    }
   };
 
   const handleFileChange = async (
@@ -180,107 +249,131 @@ export function ChatComposer({
     }
   };
 
-  const totalBytes = totalAttachmentBytes(attachments);
+  const attachmentSummary = formatAttachmentSummary(attachments);
+  const describedBy =
+    attachments.length > 0
+      ? `${promptHintId} ${attachmentsStatusId}`
+      : promptHintId;
 
   return (
     <div className="mx-auto w-full max-w-3xl px-2 pb-2 pt-1 sm:px-4 sm:pb-4">
       <form
+        aria-busy={isBusy}
+        aria-label="Message composer"
         className="rat-glass-surface rounded-[10px] p-2 sm:p-2.5 transition-shadow focus-within:ring-2 focus-within:ring-ring"
         onSubmit={handleSubmit}
       >
+        <span aria-live="polite" className="sr-only" role="status">
+          {readingAttachments > 0 ? "Reading attachment…" : ""}
+        </span>
+
         {attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
-            {attachments.map((item, idx) => (
-              <Badge
-                className="gap-1 rounded-md px-2 py-0.5 text-[11px] font-normal"
-                key={item.id}
-                variant="secondary"
-              >
-                <span className="max-w-[180px] truncate">{item.label}</span>
-                <button
-                  aria-label={`Remove ${item.label}`}
-                  className="ml-0.5 rounded-sm p-0.5 hover:bg-foreground/10 disabled:opacity-50"
-                  disabled={controlsLocked}
-                  onClick={(e) => {
-                    if (!isTrustedClick(e.nativeEvent) || controlsLocked) return;
-                    onRemoveAttachment(idx);
-                  }}
-                  type="button"
+            <div
+              aria-label="Staged attachments"
+              className="flex flex-wrap items-center gap-1.5"
+              role="list"
+            >
+              {attachments.map((item, idx) => (
+                <Badge
+                  className="gap-1 rounded-md px-2 py-0.5 text-[11px] font-normal"
+                  key={item.id}
+                  role="listitem"
+                  variant="secondary"
                 >
-                  <XIcon className="size-3" />
-                </button>
-              </Badge>
-            ))}
-            <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-              {attachments.length}/8 · {Math.ceil(totalBytes / 1024)} KiB
+                  <span className="max-w-[180px] truncate">{item.label}</span>
+                  <button
+                    aria-label={`Remove ${item.label}`}
+                    className="ml-0.5 rounded-sm p-0.5 hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                    disabled={controlsLocked}
+                    onClick={(e) => {
+                      if (!isTrustedClick(e.nativeEvent) || controlsLocked) return;
+                      onRemoveAttachment(idx);
+                    }}
+                    type="button"
+                  >
+                    <XIcon aria-hidden="true" className="size-3" />
+                  </button>
+                </Badge>
+              ))}
+            </div>
+            <span
+              aria-atomic="true"
+              aria-label={attachmentSummary.ariaLabel}
+              aria-live="polite"
+              className="ml-auto font-mono text-[10px] text-muted-foreground"
+              id={attachmentsStatusId}
+              role="status"
+            >
+              {attachmentSummary.text}
             </span>
           </div>
         )}
 
         {showRefInput && caps.resourceLink && (
-          <div className="mb-2 flex items-center gap-1.5 px-1">
+          <div
+            aria-label="Attach resource reference"
+            className="mb-2 flex items-center gap-1.5 px-1"
+            id={refPanelId}
+            role="group"
+          >
             <Input
+              aria-label="Resource path or URI"
               className="h-7 text-xs font-mono"
               disabled={controlsLocked}
               onChange={(e) => setReferenceInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  if (!isTrustedClick(e.nativeEvent) || controlsLocked) return;
-                  const trimmed = referenceInput.trim();
-                  if (!trimmed) return;
-                  const payload = { type: "reference" as const, path: trimmed };
-                  stageAttachment({
-                    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-                    label: `Ref: ${trimmed}`,
-                    sizeBytes: estimatePayloadBytes(payload),
-                    payload,
-                  });
-                  setReferenceInput("");
-                  setShowRefInput(false);
-                }
-              }}
+              onKeyDown={handleReferenceKeyDown}
               placeholder="Path or resource URI (e.g. src/main.ts)"
+              ref={refInputRef}
               value={referenceInput}
             />
             <Button
+              aria-label="Add resource reference"
               disabled={controlsLocked || !referenceInput.trim()}
               onClick={handleStageReference}
               size="sm"
               type="button"
               variant="secondary"
             >
-              <PlusIcon className="size-3.5 mr-1" />
+              <PlusIcon aria-hidden="true" className="size-3.5 mr-1" />
               Add
             </Button>
           </div>
         )}
 
+        <p className="sr-only" id={promptHintId}>
+          Press Enter to send, Shift+Enter for a newline, and Up or Down arrow to browse prompt history.
+        </p>
+
         <Textarea
+          aria-busy={writing || awaitingSend || undefined}
+          aria-describedby={describedBy}
+          aria-keyshortcuts="Enter"
           aria-label="Prompt"
           className="min-h-[44px] max-h-40 w-full resize-none border-0 bg-transparent px-1.5 py-1 text-sm shadow-none focus-visible:ring-0"
           onChange={(e) => onTextChange(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={
-            state?.blocked
-              ? "Session is blocked…"
-              : isTurnActive
-                ? "Agent is working…"
-                : "Ask Rat anything… (Enter to send, Shift+Enter for newline)"
-          }
+          placeholder={getComposerPlaceholder(state)}
           readOnly={writing || awaitingSend}
+          ref={textareaRef}
           rows={2}
           value={text}
         />
 
         <div className="mt-1.5 flex items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-1">
+          <div
+            aria-label={anyAttachmentCap ? "Attachments" : undefined}
+            className="flex items-center gap-1"
+            role={anyAttachmentCap ? "group" : undefined}
+          >
             {anyAttachmentCap && (
               <>
                 {caps.resourceLink && (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
+                        aria-controls={showRefInput ? refPanelId : undefined}
+                        aria-expanded={showRefInput}
                         aria-label="Attach resource reference"
                         className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                         disabled={controlsLocked}
@@ -288,11 +381,12 @@ export function ChatComposer({
                           if (!isTrustedClick(e.nativeEvent)) return;
                           setShowRefInput((v) => !v);
                         }}
+                        ref={refToggleRef}
                         size="sm"
                         type="button"
                         variant="ghost"
                       >
-                        <Link2Icon className="size-3.5 mr-1" />
+                        <Link2Icon aria-hidden="true" className="size-3.5 mr-1" />
                         Ref
                       </Button>
                     </TooltipTrigger>
@@ -303,9 +397,11 @@ export function ChatComposer({
                   <>
                     <input
                       accept=".txt,.md,.csv,.json,.log"
+                      aria-hidden="true"
                       className="hidden"
                       onChange={(e) => void handleFileChange(e, "text")}
                       ref={textFileRef}
+                      tabIndex={-1}
                       type="file"
                     />
                     <Tooltip>
@@ -323,7 +419,7 @@ export function ChatComposer({
                           type="button"
                           variant="ghost"
                         >
-                          <FileTextIcon className="size-3.5 mr-1" />
+                          <FileTextIcon aria-hidden="true" className="size-3.5 mr-1" />
                           Text
                         </Button>
                       </TooltipTrigger>
@@ -335,9 +431,11 @@ export function ChatComposer({
                   <>
                     <input
                       accept="image/png,image/jpeg"
+                      aria-hidden="true"
                       className="hidden"
                       onChange={(e) => void handleFileChange(e, "image")}
                       ref={imageFileRef}
+                      tabIndex={-1}
                       type="file"
                     />
                     <Tooltip>
@@ -355,7 +453,7 @@ export function ChatComposer({
                           type="button"
                           variant="ghost"
                         >
-                          <ImageIcon className="size-3.5 mr-1" />
+                          <ImageIcon aria-hidden="true" className="size-3.5 mr-1" />
                           Image
                         </Button>
                       </TooltipTrigger>
@@ -370,6 +468,7 @@ export function ChatComposer({
           <div className="flex items-center gap-1.5">
             {isTurnActive ? (
               <Button
+                aria-keyshortcuts="Escape"
                 aria-label="Stop generation"
                 className="h-8 rounded-md px-2.5 text-xs"
                 disabled={!stopEnabled}
@@ -381,18 +480,19 @@ export function ChatComposer({
                 type="button"
                 variant="destructive"
               >
-                <SquareIcon className="size-3 mr-1 fill-current" />
+                <SquareIcon aria-hidden="true" className="size-3 mr-1 fill-current" />
                 Stop
               </Button>
             ) : (
               <Button
+                aria-keyshortcuts="Enter"
                 aria-label="Send message"
                 className="size-8 rounded-md p-0"
                 disabled={!sendEnabled}
                 size="icon"
                 type="submit"
               >
-                <ArrowUpIcon className="size-4" />
+                <ArrowUpIcon aria-hidden="true" className="size-4" />
               </Button>
             )}
           </div>
