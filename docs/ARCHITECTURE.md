@@ -357,7 +357,7 @@ Two layers prevent unbounded memory growth under slow clients or high-volume age
 
 ### 5.1 Module Entrypoints
 
-The Lua plugin currently consists of four files under the repo root and `rex/` (plus one standalone SwiftUI terminal-app adapter):
+The Lua plugin consists of `init.lua` and the core files under `rex/` (plus one standalone SwiftUI terminal-app adapter):
 
 - **`init.lua`**: Dual entrypoint for Amber (`amber.setup`) and direct `dofile()`. Prepends `<repo>/rex/?.lua` and `<repo>/rex/?/init.lua` to `package.path`, loads `rat`, and calls `M.setup{}` automatically when executed with `rex.args ~= nil`.
 - **`rex/rex-chat.lua`**: Amber entrypoint matching the repository name (`andrew-bierman/rex-chat`) so Amber does not require `main = "rat"`; delegates via `loadfile` to `rex/rat.lua`.
