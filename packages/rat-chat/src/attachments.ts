@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * Attachment shapes the owner accepts on `submit`. The owner decodes these
@@ -38,7 +39,45 @@ export function expandHome(input: string): string {
   return input;
 }
 
-function convertOne(item: unknown): OwnerAttachment | string {
+export interface AttachmentOptions {
+  /** Absolute directory that relative file references resolve against. */
+  baseDir?: string;
+}
+
+/**
+ * The working directory the owner recorded in `<stateDir>/launch.json`, or
+ * undefined when the file is missing, malformed, or holds no absolute path.
+ */
+export function readLaunchCwd(stateDir: string): string | undefined {
+  try {
+    const launch = JSON.parse(fs.readFileSync(path.join(stateDir, "launch.json"), "utf8")) as {
+      cwd?: unknown;
+    } | null;
+    const cwd = launch?.cwd;
+    return typeof cwd === "string" && path.isAbsolute(cwd) ? cwd : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Resolves what a user typed as a file reference to an absolute path, or explains why it cannot. */
+function resolveReference(typed: string, baseDir?: string): { path: string } | { error: string } {
+  const input = typed.trim();
+  if (/^file:\/\//i.test(input)) {
+    try {
+      return { path: path.resolve(fileURLToPath(input)) };
+    } catch {
+      // Another host, an escaped "/", or a broken percent escape.
+      return { error: `File reference is not a valid file URI: ${typed}` };
+    }
+  }
+  const expanded = expandHome(input);
+  if (path.isAbsolute(expanded)) return { path: path.resolve(expanded) };
+  if (baseDir !== undefined && path.isAbsolute(baseDir)) return { path: path.resolve(baseDir, expanded) };
+  return { error: `File reference must be an absolute path: ${typed}` };
+}
+
+function convertOne(item: unknown, options: AttachmentOptions): OwnerAttachment | string {
   if (!item || typeof item !== "object" || Array.isArray(item)) {
     return "Invalid attachment item.";
   }
@@ -50,11 +89,11 @@ function convertOne(item: unknown): OwnerAttachment | string {
       if (typeof record.path !== "string" || record.path.trim().length === 0) {
         return "A file reference needs a path.";
       }
-      const expanded = expandHome(record.path.trim());
-      if (!path.isAbsolute(expanded)) {
-        return `File reference must be an absolute path: ${record.path}`;
+      const reference = resolveReference(record.path, options.baseDir);
+      if ("error" in reference) {
+        return reference.error;
       }
-      const resolved = path.resolve(expanded);
+      const resolved = reference.path;
       let size: number;
       try {
         const stat = fs.statSync(resolved);
@@ -116,11 +155,13 @@ function convertOne(item: unknown): OwnerAttachment | string {
  * the owner only knows `resource_link`, `resource` and `image`. Passing the
  * composer shapes through unconverted makes the owner fail to decode the
  * request, and that failure reads as an unconfirmed send that blocks the session.
+ *
+ * A relative reference resolves against `options.baseDir`; without one it is refused.
  */
-export function toOwnerAttachments(items: unknown[]): AttachmentConversion {
+export function toOwnerAttachments(items: unknown[], options: AttachmentOptions = {}): AttachmentConversion {
   const attachments: OwnerAttachment[] = [];
   for (const item of items) {
-    const converted = convertOne(item);
+    const converted = convertOne(item, options);
     if (typeof converted === "string") {
       return { ok: false, error: converted };
     }

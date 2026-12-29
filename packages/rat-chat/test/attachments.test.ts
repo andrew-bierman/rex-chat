@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { fileUri, toOwnerAttachments } from "../src/attachments";
+import { fileUri, readLaunchCwd, toOwnerAttachments } from "../src/attachments";
 import { makeTempStateDir } from "./mock-owner";
 
 const cleanups: Array<() => void> = [];
@@ -54,6 +54,77 @@ describe("toOwnerAttachments", () => {
     }
   });
 
+  test("resolves a relative reference against the base directory", () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "src"));
+    fs.writeFileSync(path.join(dir, "src", "main.ts"), "hello");
+    fs.writeFileSync(path.join(dir, "notes.md"), "hi");
+    const baseDir = path.join(dir, "src");
+
+    const cases: Array<[string, string, string, number]> = [
+      ["src/main.ts", dir, path.join(dir, "src", "main.ts"), 5],
+      [" ./src/main.ts ", dir, path.join(dir, "src", "main.ts"), 5],
+      ["../notes.md", baseDir, path.join(dir, "notes.md"), 2],
+      ["../src/./main.ts", baseDir, path.join(dir, "src", "main.ts"), 5],
+    ];
+    for (const [input, base, file, size] of cases) {
+      expect(toOwnerAttachments([{ type: "reference", path: input }], { baseDir: base })).toEqual({
+        ok: true,
+        attachments: [{ type: "resource_link", uri: `file://${file}`, name: path.basename(file), size }],
+      });
+    }
+  });
+
+  test("an absolute reference ignores the base directory", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "notes.md");
+    fs.writeFileSync(file, "hello");
+    expect(toOwnerAttachments([{ type: "reference", path: file }], { baseDir: "/no/such/base" })).toEqual({
+      ok: true,
+      attachments: [{ type: "resource_link", uri: `file://${file}`, name: "notes.md", size: 5 }],
+    });
+  });
+
+  test("names the path as typed when a relative reference cannot be used", () => {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, "src"));
+    expect(toOwnerAttachments([{ type: "reference", path: "src/absent.ts" }], { baseDir: dir })).toEqual({
+      ok: false,
+      error: "File reference not found: src/absent.ts",
+    });
+    expect(toOwnerAttachments([{ type: "reference", path: "src" }], { baseDir: dir })).toEqual({
+      ok: false,
+      error: "File reference is not a file: src",
+    });
+    // A base that is itself relative would resolve against the bridge's own directory.
+    expect(toOwnerAttachments([{ type: "reference", path: "a.md" }], { baseDir: "rel" })).toEqual({
+      ok: false,
+      error: "File reference must be an absolute path: a.md",
+    });
+  });
+
+  test("accepts a file:// URI, decoding its escapes", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "my notes.md");
+    fs.writeFileSync(file, "hello");
+    const uri = `file://${dir}/my%20notes.md`;
+
+    expect(toOwnerAttachments([{ type: "reference", path: uri }])).toEqual({
+      ok: true,
+      attachments: [{ type: "resource_link", uri, name: "my notes.md", size: 5 }],
+    });
+    expect(toOwnerAttachments([{ type: "reference", path: `file://${dir}/absent.md` }])).toEqual({
+      ok: false,
+      error: `File reference not found: file://${dir}/absent.md`,
+    });
+    for (const bad of ["file://other-host/a.md", "file:///a%2Fb.md"]) {
+      expect(toOwnerAttachments([{ type: "reference", path: bad }], { baseDir: dir })).toEqual({
+        ok: false,
+        error: `File reference is not a valid file URI: ${bad}`,
+      });
+    }
+  });
+
   test("turns composer text into an embedded resource named by its file name", () => {
     expect(toOwnerAttachments([{ type: "text", name: "my notes.md", text: "# hi" }])).toEqual({
       ok: true,
@@ -92,6 +163,26 @@ describe("toOwnerAttachments", () => {
     expect(toOwnerAttachments([null])).toEqual({ ok: false, error: "Invalid attachment item." });
     expect(toOwnerAttachments([{ type: "image", data: 1, mimeType: "image/png" }]).ok).toBe(false);
     expect(toOwnerAttachments([{ type: "resource_link", uri: "file:///a", name: "a", size: -1 }]).ok).toBe(false);
+  });
+});
+
+describe("readLaunchCwd", () => {
+  test("reads the working directory the owner recorded", () => {
+    const dir = tempDir();
+    fs.writeFileSync(
+      path.join(dir, "launch.json"),
+      JSON.stringify({ agent: "/usr/bin/agent", args: [], cwd: "/work/project" }),
+    );
+    expect(readLaunchCwd(dir)).toBe("/work/project");
+  });
+
+  test("is undefined when launch.json is missing, corrupt, or has no absolute cwd", () => {
+    const dir = tempDir();
+    expect(readLaunchCwd(dir)).toBeUndefined();
+    for (const content of ["", "{", "null", "[]", "{}", '{"cwd":1}', '{"cwd":""}', '{"cwd":"rel/dir"}']) {
+      fs.writeFileSync(path.join(dir, "launch.json"), content);
+      expect(readLaunchCwd(dir)).toBeUndefined();
+    }
   });
 });
 
