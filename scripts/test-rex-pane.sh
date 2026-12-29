@@ -748,3 +748,72 @@ local b = layer_call.params.bounds
 assert(b[1] == 0 and b[2] == 0 and b[3] == 1 and b[4] == 1, "expected full-screen [0,0,1,1] bounds on compact/iOS viewport")
 LUA
 echo "PASS: callable rex.exec, window_id resolution, and compact/iOS bounds"
+
+# Test 8: fresh_state_dir avoids same-second collisions and args.state with journal uses open
+rm -rf "$scratch/home/.local/share/rat-chat/sessions"
+mkdir -p "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1"
+touch "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1/journal"
+mkdir -p "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1-$(date +%s)"
+touch "$scratch/home/.local/share/rat-chat/sessions/block_reopen-1-$(date +%s)/journal"
+
+HOME="$scratch/home" XDG_DATA_HOME="$scratch/home/.local/share" REPO_ROOT="$repo_root" TEST_TMP="$scratch" PATH="$scratch/path_bin:$PATH" "$lua_bin" - <<'LUA'
+local repo = assert(os.getenv("REPO_ROOT"))
+local tmp = assert(os.getenv("TEST_TMP"))
+local fake_bin = tmp .. "/path_bin"
+local xdg_data = assert(os.getenv("XDG_DATA_HOME"))
+local saved_state = xdg_data .. "/rat-chat/sessions/block_reopen-1"
+
+local actions = {}
+local pick_requests = {}
+local calls = {}
+
+_G.rex = {
+  action = function(def) actions[def.name] = def end,
+  call = function(method, params)
+    calls[#calls + 1] = { method = method, params = params }
+    if method == "session.new_layer" or method == "session.new_split" then
+      return { ok = true }, nil
+    elseif method == "session.view" then
+      return { windows = {} }, nil
+    elseif method == "session.list" then
+      return { sessions = {} }, nil
+    end
+    return {}, nil
+  end,
+  ui = {
+    pick = function(req)
+      pick_requests[#pick_requests + 1] = req
+      return nil
+    end,
+  },
+}
+
+local register = dofile(repo .. "/rex/rat_pane.lua")
+register({ bin = fake_bin .. "/rat-chat", owner = fake_bin .. "/rat-rex-owner" })
+
+-- Explicit args.state with saved journal (and no sock) must use "open", not "new"
+actions.rex_chat.run({ session_id = "sess-1", block_id = "block:reopen-1" }, { state = saved_state })
+local open_call = calls[#calls]
+assert(open_call.method == "session.new_layer", "expected session.new_layer for saved state")
+local cmd = open_call.params.layout.block.options.command
+assert(cmd[2] == "open" and cmd[3] == saved_state, "expected rat-chat open on saved state, got " .. tostring(cmd[2]))
+
+-- Picker new:* must skip existing block_reopen-1-<epoch> dir to avoid same-second collision
+os.execute("ln -sf " .. fake_bin .. "/rat-chat " .. fake_bin .. "/agy")
+local ok, err = pcall(function()
+  actions.rex_chat.run({ session_id = "sess-1", block_id = "block:reopen-1" }, { pick = true })
+end)
+assert(ok, "picker failed: " .. tostring(err))
+assert(#pick_requests == 1, "expected 1 pick request")
+local chosen_new_state = nil
+for _, item in ipairs(pick_requests[1].items) do
+  if item.id == "new:agy" then
+    chosen_new_state = item.subtitle
+    break
+  end
+end
+assert(chosen_new_state ~= nil, "expected new:agy item")
+local f = io.open(chosen_new_state .. "/journal", "rb")
+assert(f == nil, "fresh_state_dir collided with an existing journal: " .. tostring(chosen_new_state))
+LUA
+echo "PASS: fresh_state_dir collision avoidance and saved journal reopen"
