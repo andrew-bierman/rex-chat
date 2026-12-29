@@ -128,7 +128,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       theme = optionValue(mainArgs, ++i, "--theme requires a theme name.");
     } else if (arg === "--port") {
       const rawPort = optionValue(mainArgs, ++i, "--port requires a port number.");
-      const parsed = Number(rawPort);
+      const parsed = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
         throw new Error(`Invalid port: ${rawPort}`);
       }

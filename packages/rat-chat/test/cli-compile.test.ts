@@ -330,5 +330,7 @@ describe("compiled dist/rat-chat binary", () => {
   test("parseCliArgs rejects unexpected extra arguments for setup", async () => {
     const { parseCliArgs } = await import("../src/cli");
     expect(() => parseCliArgs(["setup", "--bogus"])).toThrow("Unexpected argument for setup: --bogus");
+    expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "1e2"])).toThrow("Invalid port: 1e2");
+    expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "0x10"])).toThrow("Invalid port: 0x10");
   });
 });
