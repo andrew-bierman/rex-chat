@@ -469,7 +469,7 @@ export function ChatComposer({
             {isTurnActive ? (
               <Button
                 aria-keyshortcuts="Escape"
-                aria-label="Stop generation"
+                aria-label={state?.turn?.stopping ? "Stopping generation" : "Stop generation"}
                 className="h-8 rounded-md px-2.5 text-xs"
                 disabled={!stopEnabled}
                 onClick={(e) => {

@@ -208,6 +208,6 @@ describe("ChatComposer ARIA & keyboard markup", () => {
         turn: { id: "t-1", cursor: 2, active: true, stopping: true, events: [] },
       }),
     });
-    expect(stoppingHtml).toMatch(/aria-label="Stop generation"[^>]*disabled=""/);
+    expect(stoppingHtml).toMatch(/aria-label="Stopping generation"[^>]*disabled=""/);
   });
 });

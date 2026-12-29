@@ -104,6 +104,13 @@ describe("theme", () => {
     expect(parseThemeParams("")).toBeNull();
   });
 
+  test("parseThemeParams ignores Object.prototype keys used as preset names", () => {
+    for (const key of ["toString", "constructor", "__proto__", "hasOwnProperty", "valueOf"]) {
+      expect(parseThemeParams(`?themePreset=${key}`)).toBeNull();
+      expect(parseThemeParams(`?theme=${key}`)).toBeNull();
+    }
+  });
+
   test("parseThemeParams rejects malformed, incomplete, oversized, or CSS-injection tokens", () => {
     expect(parseThemeParams(`?terminalTheme=${encodeTheme(null)}`)).toBeNull();
     expect(parseThemeParams(`?terminalTheme=${encodeTheme([SAMPLE_THEME])}`)).toBeNull();
