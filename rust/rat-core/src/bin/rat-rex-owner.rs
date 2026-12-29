@@ -172,6 +172,47 @@ struct Owner {
     interaction: Interaction,
 }
 
+fn replay_page(
+    all_turns: &[Arc<Turn>],
+    cursor: usize,
+    rich: bool,
+    limit: Option<usize>,
+) -> Result<Value> {
+    let turns = all_turns.get(cursor..).ok_or("Cursor beyond the journal")?;
+    let limit = if rich {
+        limit.unwrap_or(1).clamp(1, 32)
+    } else {
+        turns.len()
+    };
+    let page_bytes = if rich {
+        REPLAY_PAGE_BYTES
+    } else {
+        PLAIN_REPLAY_PAGE_BYTES
+    };
+    let mut entries = Vec::new();
+    let mut bytes = 0;
+    for turn in turns.iter().take(limit) {
+        let mut entry = json!({"prompt":turn.prompt, "reply":turn.reply});
+        if rich {
+            if let Some(content) = &turn.rich {
+                entry["content"] = serde_json::from_str(content)?;
+            }
+        }
+        bytes += entry.to_string().len() + 1;
+        if bytes > page_bytes && !entries.is_empty() {
+            break;
+        }
+        entries.push(entry);
+    }
+    let next_cursor = cursor + entries.len();
+    let more = entries.len() < turns.len();
+    let mut result = json!({"cursor":next_cursor, "turns":entries});
+    if rich || more {
+        result["more"] = json!(more);
+    }
+    Ok(result)
+}
+
 impl Owner {
     /// Waits until the recorded turns are at least as new as the live turn a
     /// client can see. A turn stops being active just before it is recorded, so
@@ -194,45 +235,8 @@ impl Owner {
             } => {
                 self.settle_history();
                 // Clones pointers, not turns, so a slow reader blocks nobody.
-                let turns = self
-                    .history
-                    .lock()
-                    .unwrap()
-                    .get(cursor..)
-                    .ok_or("Cursor beyond the journal")?
-                    .to_vec();
-                let limit = if rich {
-                    limit.unwrap_or(1).clamp(1, 32)
-                } else {
-                    turns.len()
-                };
-                let page_bytes = if rich {
-                    REPLAY_PAGE_BYTES
-                } else {
-                    PLAIN_REPLAY_PAGE_BYTES
-                };
-                let mut entries = Vec::new();
-                let mut bytes = 0;
-                for turn in turns.iter().take(limit) {
-                    let mut entry = json!({"prompt":turn.prompt, "reply":turn.reply});
-                    if rich {
-                        if let Some(content) = &turn.rich {
-                            entry["content"] = serde_json::from_str(content)?;
-                        }
-                    }
-                    bytes += entry.to_string().len() + 1;
-                    if bytes > page_bytes && !entries.is_empty() {
-                        break;
-                    }
-                    entries.push(entry);
-                }
-                let next_cursor = cursor + entries.len();
-                let more = entries.len() < turns.len();
-                let mut result = json!({"cursor":next_cursor, "turns":entries});
-                if rich || more {
-                    result["more"] = json!(more);
-                }
-                Ok(result)
+                let turns = self.history.lock().unwrap().clone();
+                replay_page(&turns, cursor, rich, limit)
             }
             Request::Submit { text, attachments } => {
                 let _submission = self
@@ -691,5 +695,56 @@ mod tests {
             .unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         assert!(read_request(&mut server).is_err());
+    }
+
+    #[test]
+    fn replay_page_paginates_rich_and_plain_turns_and_rejects_out_of_bounds_cursor() {
+        let turns = vec![
+            Arc::new(Turn {
+                prompt: "p1".into(),
+                reply: "r1".into(),
+                rich: Some(r#"{"prompt":[],"reply":[{"kind":"text"}]}"#.into()),
+            }),
+            Arc::new(Turn {
+                prompt: "p2".into(),
+                reply: "r2".into(),
+                rich: None,
+            }),
+        ];
+
+        assert!(replay_page(&turns, 3, false, None).is_err());
+
+        let at_end = replay_page(&turns, 2, false, None).unwrap();
+        assert_eq!(at_end["cursor"], 2);
+        assert_eq!(at_end["turns"].as_array().unwrap().len(), 0);
+        assert!(at_end.get("more").is_none());
+
+        let plain = replay_page(&turns, 0, false, None).unwrap();
+        assert_eq!(plain["cursor"], 2);
+        assert_eq!(plain["turns"].as_array().unwrap().len(), 2);
+        assert!(plain.get("more").is_none());
+
+        let rich_one = replay_page(&turns, 0, true, Some(0)).unwrap();
+        assert_eq!(rich_one["cursor"], 1);
+        assert_eq!(rich_one["more"], true);
+        assert_eq!(rich_one["turns"][0]["content"]["reply"][0]["kind"], "text");
+
+        let large_reply = "x".repeat(PLAIN_REPLAY_PAGE_BYTES);
+        let big_turns = vec![
+            Arc::new(Turn {
+                prompt: "p1".into(),
+                reply: large_reply.clone(),
+                rich: None,
+            }),
+            Arc::new(Turn {
+                prompt: "p2".into(),
+                reply: large_reply,
+                rich: None,
+            }),
+        ];
+        let paged = replay_page(&big_turns, 0, false, None).unwrap();
+        assert_eq!(paged["cursor"], 1);
+        assert_eq!(paged["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["more"], true);
     }
 }

@@ -249,6 +249,47 @@ fn nul_in_agent_reply_is_replaced_instead_of_wedging_the_session() {
 }
 
 #[test]
+fn restore_agent_reconnects_exact_session_and_rejects_unresolved_turn() {
+    let fixture = Fixture::new("restore-agent");
+    let path = fixture.journal();
+    let fake = Fake::default();
+    let mut owner = Session::create(&path, origin(), fake.clone()).unwrap();
+    owner.submit("one").unwrap();
+
+    // Succeeding restore_agent calls restore_exact with the saved ACP session ID.
+    owner.restore_agent().unwrap();
+    assert_eq!(fake.calls.lock().unwrap().restores, [ID]);
+    owner.submit("two").unwrap();
+    assert_eq!(owner.replay(0).unwrap().len(), 2);
+
+    // Unresolved turn blocks restore_agent without touching the agent.
+    let restores_before = fake.calls.lock().unwrap().restores.len();
+    assert!(matches!(
+        owner.submit_with("three", |_, _| Err(Failure::AgentFailed)),
+        Err(Failure::AgentFailed)
+    ));
+    assert!(matches!(
+        owner.restore_agent(),
+        Err(Failure::UnresolvedTurn)
+    ));
+    assert_eq!(fake.calls.lock().unwrap().restores.len(), restores_before);
+
+    // Failed restore_agent leaves session intact.
+    let fixture_fail = Fixture::new("restore-agent-fail");
+    let fail_fake = Fake {
+        deny_resume: true,
+        ..Fake::default()
+    };
+    let mut fail_owner = Session::create(&fixture_fail.journal(), origin(), fail_fake).unwrap();
+    fail_owner.submit("one").unwrap();
+    assert!(matches!(
+        fail_owner.restore_agent(),
+        Err(Failure::ResumeUnavailable)
+    ));
+    assert_eq!(fail_owner.replay(0).unwrap().len(), 1);
+}
+
+#[test]
 fn invalid_fields_and_corrupt_journals_are_rejected() {
     let fixture = Fixture::new("invalid-fields");
     let fake = Fake::default();
