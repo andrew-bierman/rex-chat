@@ -463,10 +463,14 @@ fn linger(stream: &mut UnixStream) {
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
     {
-        if stream.set_read_timeout(Some(time_left)).is_err()
-            || !matches!(stream.read(&mut buffer), Ok(count) if count > 0)
-        {
+        if stream.set_read_timeout(Some(time_left)).is_err() {
             return;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
         }
     }
 }
@@ -481,13 +485,19 @@ fn read_request(stream: &mut UnixStream) -> Result<Request> {
             .filter(|duration| !duration.is_zero())
             .ok_or("Request timed out")?;
         stream.set_read_timeout(Some(time_left))?;
-        let count = stream
-            .read(&mut buffer)
-            .map_err(|error| match error.kind() {
-                // An expired socket timeout reads as EAGAIN, which tells a client nothing.
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "Request timed out".into(),
-                _ => Box::<dyn Error>::from(error),
-            })?;
+        let count = match stream.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(match error.kind() {
+                    // An expired socket timeout reads as EAGAIN, which tells a client nothing.
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                        "Request timed out".into()
+                    }
+                    _ => Box::<dyn Error>::from(error),
+                });
+            }
+        };
         if count == 0 {
             return Ok(serde_json::from_slice(&request)?);
         }
@@ -631,5 +641,31 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(remaining.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn read_request_accepts_valid_json_and_rejects_oversized_or_malformed_payloads() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.write_all(br#"{"op":"discover"}"#).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(matches!(read_request(&mut server), Ok(Request::Discover)));
+
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.write_all(br#"{"op":"unknown"}"#).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(read_request(&mut server).is_err());
+
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || {
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..(MAX_REQUEST / chunk.len() + 1) {
+                if client.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let err = read_request(&mut server).err().unwrap();
+        assert!(err.to_string().contains("2 MiB"));
+        let _ = writer.join();
     }
 }

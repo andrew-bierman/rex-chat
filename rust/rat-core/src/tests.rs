@@ -247,3 +247,37 @@ fn nul_in_agent_reply_is_replaced_instead_of_wedging_the_session() {
     assert_eq!(history[0].rich.as_deref(), Some("{\"x\":\"c\u{fffd}d\"}"));
     assert_eq!(history[1].reply, "reply to two");
 }
+
+#[test]
+fn invalid_fields_and_corrupt_journals_are_rejected() {
+    let fixture = Fixture::new("invalid-fields");
+    let fake = Fake::default();
+
+    for bad_id in ["", "bad\0id"] {
+        assert!(matches!(
+            Session::attach(&fixture.journal(), origin(), fake.clone(), bad_id.into()),
+            Err(Failure::InvalidField)
+        ));
+    }
+
+    let mut bad_origin = origin();
+    bad_origin.pane = String::new();
+    assert!(matches!(
+        Session::create(&fixture.journal(), bad_origin, fake.clone()),
+        Err(Failure::InvalidField)
+    ));
+
+    let corrupt = fixture.0.join("corrupt");
+    fs::write(&corrupt, b"not-rat-proof\0").unwrap();
+    assert!(matches!(
+        Session::reopen(&corrupt, origin(), fake.clone()),
+        Err(Failure::InvalidJournal)
+    ));
+
+    let missing_nul = fixture.0.join("unterminated");
+    fs::write(&missing_nul, b"rat-proof-1\0host\0session\0pane").unwrap();
+    assert!(matches!(
+        Session::reopen(&missing_nul, origin(), fake),
+        Err(Failure::InvalidJournal)
+    ));
+}
