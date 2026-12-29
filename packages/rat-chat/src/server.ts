@@ -1,36 +1,18 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import { createAssetResolver } from "./assets";
-import { toOwnerAttachments } from "./attachments";
-import { canPushSnapshot, parseRequestUrl, readJsonBody } from "./http";
 import {
-  ACTION_UNCONFIRMED_STATUS,
-  DISCONNECTED_STATUS,
-  EARLY_HISTORY_TIMEOUT_MS,
-  PRE_SEND_ERRORS,
-  endDisconnectedTurn,
-  promptTextError,
-  settledStatus,
-  undeliveredReason,
-} from "./session-controller";
-import {
-  OwnerClient,
-  OwnerError,
-  RICH_REQUEST_LIMIT,
-  type DiscoverResult,
-  type TurnSnapshot,
-  type ReplayTurn,
-} from "./owner";
-
-const CSP_HEADER =
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'";
-
-const PERMISSION_LABELS: Record<string, string> = {
-  allow_once: "Allow once",
-  allow_always: "Always allow",
-  reject_once: "Reject once",
-  reject_always: "Always reject",
-};
+  BRIDGE_CSP_HEADER,
+  canPushSnapshot,
+  jsonResponse as baseJsonResponse,
+  parseCookies,
+  parseRequestUrl,
+  readJsonBody,
+  securityHeaders as baseSecurityHeaders,
+} from "./http";
+import { OwnerClient, RICH_REQUEST_LIMIT, type DiscoverResult, type ReplayTurn, type TurnSnapshot } from "./owner";
+import { timingSafeEqualStr } from "./service-auth";
+import { OwnerSessionController, stateSignature } from "./session-controller";
 
 export interface OfferItem {
   turn_id: string;
@@ -74,46 +56,6 @@ export interface BridgeServer {
   stop(closeActiveConnections?: boolean): void;
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-function parseCookies(header: string | null): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    const k = part.slice(0, idx).trim();
-    const v = part.slice(idx + 1).trim();
-    out[k] = v;
-  }
-  return out;
-}
-
-function buildOffers(turn: TurnSnapshot | null): OfferItem[] {
-  if (!turn || !turn.active || turn.stopping) return [];
-  const offers: OfferItem[] = [];
-  for (const perm of turn.permissions ?? []) {
-    const title = perm.tool_call?.title ?? "Tool permission";
-    for (const opt of perm.options ?? []) {
-      const label = PERMISSION_LABELS[opt.kind] ?? opt.name ?? opt.kind;
-      offers.push({
-        turn_id: turn.id,
-        permission_id: perm.permission_id,
-        option_id: opt.optionId,
-        label,
-        kind: opt.kind,
-        title,
-      });
-    }
-  }
-  return offers;
-}
-
 function defaultFocusTerminal(location: NonNullable<DiscoverResult["rex"]>): Promise<void> {
   const sessionId = location.session_id;
   const blockId = location.block_id;
@@ -138,14 +80,7 @@ function defaultFocusTerminal(location: NonNullable<DiscoverResult["rex"]>): Pro
 }
 
 function securityHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  return {
-    "Cache-Control": "no-store",
-    "Content-Security-Policy": CSP_HEADER,
-    "Referrer-Policy": "no-referrer",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    ...extra,
-  };
+  return baseSecurityHeaders(extra, BRIDGE_CSP_HEADER);
 }
 
 function jsonResponse(
@@ -153,21 +88,7 @@ function jsonResponse(
   body: unknown,
   extraHeaders: Record<string, string> = {},
 ): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: securityHeaders({
-      "Content-Type": "application/json; charset=utf-8",
-      ...extraHeaders,
-    }),
-  });
-}
-
-function stateSignature(snap: ChatStateSnapshot): string {
-  const turnKey = snap.turn
-    ? `${snap.turn.id}:${snap.turn.active}:${snap.turn.stopping}:${snap.turn.cursor}:${snap.turn.stop_reason ?? ""}:${snap.turn.error ?? ""}:${snap.turn.events?.length ?? 0}`
-    : "null";
-  const offerKey = snap.offers.map((o) => `${o.turn_id}:${o.permission_id}:${o.option_id}`).join(",");
-  return `${snap.revision}|${snap.status}|${snap.blocked}|${snap.pending ?? ""}|${snap.pending_files}|${snap.submission ?? ""}|${snap.history.length}|${turnKey}|${offerKey}`;
+  return baseJsonResponse(status, body, extraHeaders, BRIDGE_CSP_HEADER);
 }
 
 export async function startBridgeServer(options: BridgeServerOptions): Promise<BridgeServer> {
@@ -178,129 +99,24 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
   const idlePollMs = options.idlePollMs ?? 500;
   const keepaliveMs = options.keepaliveMs ?? 15_000;
 
-  let discovery: DiscoverResult;
+  const controller = new OwnerSessionController({
+    id: "bridge",
+    owner,
+    hostLocation: { endpoint: "", host_id: "" },
+  });
+
   try {
-    discovery = await owner.discover();
+    await controller.init();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to discover rat-rex-owner at ${owner.socketPath}: ${msg}`);
   }
 
-  let history: ReplayTurn[] = [];
-  let historyCursor = 0;
-  let turn: TurnSnapshot | null = null;
-  let status = "Ready";
-  let blocked = false;
-  let pending: string | null = null;
-  let pendingFiles = 0;
-  let revision = 0;
-  let submission: ChatStateSnapshot["submission"] = null;
-  let replayNeeded = true;
-  let historyLoaded = false;
-  let earlyHistoryTurn: string | null = null;
-  let disconnected = false;
-  const controlsSent = new Set<string>();
-  const listeners = new Set<() => void>();
-
-  function notifyListeners(): void {
-    for (const fn of listeners) {
-      fn();
-    }
-  }
-
-  function snapshot(): ChatStateSnapshot {
-    return {
-      session: discovery.acp_session_id ?? "",
-      capabilities: discovery.prompt_capabilities ?? {},
-      status,
-      blocked,
-      history,
-      pending,
-      pending_files: pending !== null ? pendingFiles : 0,
-      turn,
-      offers: buildOffers(turn),
-      revision,
-      submission,
-    };
-  }
-
-  async function loadHistory(options: { timeoutMs?: number } = {}): Promise<void> {
-    let more = true;
-    while (more) {
-      const replay = await owner.replay(historyCursor, options);
-      const turns = Array.isArray(replay.turns) ? replay.turns : [];
-      if (replay.cursor !== historyCursor + turns.length) {
-        throw new OwnerError("Invalid replay cursor from owner.", "protocol");
-      }
-      if (turns.length > 0) {
-        history = [...history, ...turns];
-      }
-      historyCursor = replay.cursor;
-      more = Boolean(replay.more);
-    }
-    historyLoaded = true;
-  }
-
-  let syncInFlight: Promise<void> | null = null;
-
-  async function syncFromOwner(): Promise<void> {
-    if (syncInFlight) return syncInFlight;
-    syncInFlight = (async () => {
-      try {
-        if (disconnected) {
-          discovery = await owner.discover();
-          // A new owner process reopened the journal, which it only does when
-          // no prompt is left unresolved. The old uncertainty is settled.
-          disconnected = false;
-          blocked = false;
-          replayNeeded = true;
-          status = "Ready";
-        }
-        const previous = turn;
-        const eventsRes = await owner.events(undefined, 0);
-        const nextTurn = eventsRes.turn;
-        const beforeKey = previous ? `${previous.id}:${previous.active}` : "null";
-        const afterKey = nextTurn ? `${nextTurn.id}:${nextTurn.active}` : "null";
-        turn = nextTurn;
-        if (beforeKey !== afterKey) {
-          replayNeeded = true;
-          if (nextTurn?.stop_reason === "cancelled") {
-            status = "Stopped";
-          } else if (status === "Stopped" && nextTurn && pending === null) {
-            // Another client moved the session on since that stop.
-            status = nextTurn.active ? "Working…" : "Turn complete";
-          }
-        }
-        status = settledStatus(status, nextTurn);
-        if (replayNeeded && pending === null && !(turn && turn.active)) {
-          await loadHistory();
-          replayNeeded = false;
-        } else if (turn?.active && !historyLoaded && earlyHistoryTurn !== turn.id) {
-          // Opened while a turn is running, which can take an hour. Show the
-          // earlier turns now; try once per turn, and never fail the sync.
-          earlyHistoryTurn = turn.id;
-          await loadHistory({ timeoutMs: EARLY_HISTORY_TIMEOUT_MS }).catch(() => {});
-        }
-      } catch (err) {
-        if (err instanceof OwnerError && err.gone && !disconnected) {
-          disconnected = true;
-          turn = endDisconnectedTurn(turn);
-          status = DISCONNECTED_STATUS;
-        }
-        throw err;
-      } finally {
-        syncInFlight = null;
-      }
-    })();
-    return syncInFlight;
-  }
-
-  // Initial replay sync
-  await syncFromOwner().catch(() => {
-    // Allow server to start even if initial events/replay has a transient issue
-  });
-
-  function isApiAuthorized(req: Request, url: URL, allowQueryToken: boolean): { ok: true } | { ok: false; status: 401 | 403; error: string } {
+  function isApiAuthorized(
+    req: Request,
+    url: URL,
+    allowQueryToken: boolean,
+  ): { ok: true } | { ok: false; status: 401 | 403; error: string } {
     const headerToken = req.headers.get("x-rat-token");
     const panelHeader = req.headers.get("x-rat-panel");
     const queryToken = allowQueryToken ? url.searchParams.get("token") : null;
@@ -341,11 +157,11 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         const auth = isApiAuthorized(req, url, false);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
         try {
-          await syncFromOwner();
+          await controller.sync();
         } catch {
           return jsonResponse(503, { error: "Owner unavailable." });
         }
-        return jsonResponse(200, snapshot());
+        return jsonResponse(200, controller.snapshot());
       }
 
       if (pathname === "/api/events" && req.method === "GET") {
@@ -356,13 +172,17 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         let pollTimer: ReturnType<typeof setTimeout> | null = null;
         let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
         let wakeResolve: (() => void) | null = null;
+        let unsubscribe: (() => void) | null = null;
 
         const cleanup = () => {
           if (closed) return;
           closed = true;
           if (pollTimer) clearTimeout(pollTimer);
           if (keepaliveTimer) clearInterval(keepaliveTimer);
-          listeners.delete(onNotify);
+          if (unsubscribe) {
+            unsubscribe();
+            unsubscribe = null;
+          }
           if (wakeResolve) {
             wakeResolve();
             wakeResolve = null;
@@ -376,28 +196,28 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           }
         };
 
-        listeners.add(onNotify);
+        unsubscribe = controller.subscribe(onNotify);
         req.signal.addEventListener("abort", cleanup);
 
         const encoder = new TextEncoder();
         const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
+          start(streamController) {
             let lastSig = "";
 
             const pushSnapshot = () => {
-              if (closed || !canPushSnapshot(controller)) return;
-              const snap = snapshot();
+              if (closed || !canPushSnapshot(streamController)) return;
+              const snap = controller.snapshot();
               const sig = stateSignature(snap);
               if (sig !== lastSig) {
                 lastSig = sig;
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
+                streamController.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
               }
             };
 
             keepaliveTimer = setInterval(() => {
               if (closed) return;
               try {
-                controller.enqueue(encoder.encode(": keepalive\n\n"));
+                streamController.enqueue(encoder.encode(": keepalive\n\n"));
               } catch {
                 cleanup();
               }
@@ -406,14 +226,15 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
             const loop = async () => {
               while (!closed) {
                 try {
-                  await syncFromOwner();
+                  await controller.sync();
                 } catch {
                   // Keep the stream alive. A lost owner changes the state too,
                   // so the client still needs the snapshot below.
                 }
                 pushSnapshot();
                 if (closed) break;
-                const delay = turn?.active || pending !== null ? activePollMs : idlePollMs;
+                const snap = controller.snapshot();
+                const delay = snap.turn?.active || snap.pending !== null ? activePollMs : idlePollMs;
                 await new Promise<void>((resolve) => {
                   wakeResolve = resolve;
                   pollTimer = setTimeout(() => {
@@ -431,7 +252,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
             void loop().catch(() => {
               cleanup();
               try {
-                controller.close();
+                streamController.close();
               } catch {
                 // ignore
               }
@@ -461,92 +282,8 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         } catch (err) {
           return jsonResponse(400, { error: err instanceof Error ? err.message : "Invalid body." });
         }
-
-        if (typeof payload.revision !== "number" || !Number.isInteger(payload.revision) || payload.revision !== revision) {
-          return jsonResponse(409, { error: "The view changed. Check the chat before trying again." });
-        }
-
-        const text = payload.text;
-        const attachments = payload.attachments;
-        const textError = promptTextError(text);
-        if (typeof text !== "string" || textError !== null) {
-          return jsonResponse(400, { error: textError });
-        }
-        if (attachments !== undefined && !Array.isArray(attachments)) {
-          return jsonResponse(400, { error: "Attachments must be an array." });
-        }
-        const attachmentList = attachments ?? [];
-        if (attachmentList.length > 8) {
-          return jsonResponse(400, { error: "Attach at most 8 items." });
-        }
-        const converted = toOwnerAttachments(attachmentList);
-        if (!converted.ok) {
-          return jsonResponse(400, { error: converted.error });
-        }
-        if (text.trim().length === 0 && attachmentList.length === 0) {
-          return jsonResponse(400, { error: "Enter a message or attach a file." });
-        }
-
-        try {
-          await syncFromOwner();
-        } catch {
-          return jsonResponse(503, { error: "Owner unavailable." });
-        }
-
-        if (blocked || pending !== null || (turn && turn.active)) {
-          return jsonResponse(409, {
-            error: "The owner is busy or the previous send is unconfirmed.",
-          });
-        }
-
-        pending = text;
-        pendingFiles = attachmentList.length;
-        submission = null;
-        status = "Sending…";
-        revision += 1;
-        notifyListeners();
-
-        // Dispatch owner.submit in background so SSE stays unblocked
-        void owner
-          .submit(text, converted.attachments.length > 0 ? converted.attachments : undefined)
-          .then(
-            async (envelope) => {
-              pending = null;
-              pendingFiles = 0;
-              replayNeeded = true;
-              if (envelope.result && typeof envelope.result.cursor === "number") {
-                submission = "complete";
-                status = "Turn complete";
-              } else if (envelope.error === "ACP turn cancelled") {
-                submission = "stopped";
-                status = "Stopped";
-              } else if (typeof envelope.error === "string" && PRE_SEND_ERRORS.has(envelope.error)) {
-                submission = "rejected";
-                status = envelope.error;
-              } else {
-                submission = "uncertain";
-                blocked = true;
-                status = "Send unconfirmed. Check replay before reopening to send.";
-              }
-              revision += 1;
-              await syncFromOwner().catch(() => {});
-              notifyListeners();
-            },
-            async (err: unknown) => {
-              const undelivered = undeliveredReason(err);
-              pending = null;
-              pendingFiles = 0;
-              replayNeeded = true;
-              submission = undelivered !== null ? "rejected" : "uncertain";
-              blocked = undelivered === null;
-              status = undelivered ?? "Send unconfirmed. Check replay before reopening to send.";
-              revision += 1;
-              await syncFromOwner().catch(() => {});
-              notifyListeners();
-            },
-          );
-
-        return jsonResponse(202, snapshot());
+        const res = await controller.send(payload, { requireRevision: true });
+        return jsonResponse(res.status, res.body);
       }
 
       if (pathname === "/api/permission" && req.method === "POST") {
@@ -559,66 +296,8 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         } catch (err) {
           return jsonResponse(400, { error: err instanceof Error ? err.message : "Invalid body." });
         }
-
-        if (typeof payload.revision !== "number" || !Number.isInteger(payload.revision) || payload.revision !== revision) {
-          return jsonResponse(409, { error: "The view changed. Check the chat before trying again." });
-        }
-
-        const turnId = payload.turn_id;
-        const permissionId = payload.permission_id;
-        const optionId = payload.option_id;
-        if (
-          typeof turnId !== "string" ||
-          typeof permissionId !== "number" ||
-          !Number.isInteger(permissionId) ||
-          typeof optionId !== "string"
-        ) {
-          return jsonResponse(400, { error: "Invalid permission payload." });
-        }
-
-        try {
-          await syncFromOwner();
-        } catch {
-          return jsonResponse(503, { error: "Owner unavailable." });
-        }
-
-        if (!turn || !turn.active || turn.stopping || turn.id !== turnId) {
-          return jsonResponse(409, { error: "That turn is no longer active." });
-        }
-
-        const offers = buildOffers(turn);
-        const validOffer = offers.find(
-          (o) => o.turn_id === turnId && o.permission_id === permissionId && o.option_id === optionId,
-        );
-        if (!validOffer) {
-          return jsonResponse(409, { error: "That permission option is no longer offered." });
-        }
-
-        const controlKey = `${turnId}:${permissionId}`;
-        if (controlsSent.has(controlKey)) {
-          return jsonResponse(409, { error: "That action was already attempted." });
-        }
-        controlsSent.add(controlKey);
-
-        try {
-          const envelope = await owner.selectPermission(turnId, permissionId, optionId);
-          if (envelope.result?.queued) {
-            status = "Permission response queued";
-          } else {
-            controlsSent.delete(controlKey);
-            status = ACTION_UNCONFIRMED_STATUS;
-          }
-        } catch {
-          // Retrying is safe: the owner drops a permission once it is answered
-          // and refuses a second stop.
-          controlsSent.delete(controlKey);
-          status = ACTION_UNCONFIRMED_STATUS;
-        }
-        // Report the turn as the owner now sees it, without the answered offer.
-        await syncFromOwner().catch(() => {});
-        revision += 1;
-        notifyListeners();
-        return jsonResponse(202, snapshot());
+        const res = await controller.permission(payload);
+        return jsonResponse(res.status, res.body);
       }
 
       if (pathname === "/api/stop" && req.method === "POST") {
@@ -631,58 +310,15 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         } catch (err) {
           return jsonResponse(400, { error: err instanceof Error ? err.message : "Invalid body." });
         }
-
-        if (typeof payload.revision !== "number" || !Number.isInteger(payload.revision) || payload.revision !== revision) {
-          return jsonResponse(409, { error: "The view changed. Check the chat before trying again." });
-        }
-
-        const turnId = payload.turn_id;
-        if (typeof turnId !== "string" || !turnId) {
-          return jsonResponse(400, { error: "Invalid turn_id." });
-        }
-
-        try {
-          await syncFromOwner();
-        } catch {
-          return jsonResponse(503, { error: "Owner unavailable." });
-        }
-
-        if (!turn || !turn.active || turn.stopping || turn.id !== turnId) {
-          return jsonResponse(409, { error: "That turn is no longer active." });
-        }
-
-        const controlKey = `${turnId}:stop`;
-        if (controlsSent.has(controlKey)) {
-          return jsonResponse(409, { error: "That action was already attempted." });
-        }
-        controlsSent.add(controlKey);
-
-        try {
-          const envelope = await owner.stop(turnId);
-          if (envelope.result?.queued) {
-            status = "Stop requested";
-          } else {
-            controlsSent.delete(controlKey);
-            status = ACTION_UNCONFIRMED_STATUS;
-          }
-        } catch {
-          // Retrying is safe: the owner drops a permission once it is answered
-          // and refuses a second stop.
-          controlsSent.delete(controlKey);
-          status = ACTION_UNCONFIRMED_STATUS;
-        }
-        // Report the turn as the owner now sees it, without the answered offer.
-        await syncFromOwner().catch(() => {});
-        revision += 1;
-        notifyListeners();
-        return jsonResponse(202, snapshot());
+        const res = await controller.stop(payload);
+        return jsonResponse(res.status, res.body);
       }
 
       if (pathname === "/api/focus" && req.method === "POST") {
         const auth = isApiAuthorized(req, url, false);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
 
-        const location = discovery.rex;
+        const location = controller.rexLocation;
         if (!location?.session_id || !location?.block_id) {
           return jsonResponse(400, { error: "Rex terminal location unavailable." });
         }
@@ -752,9 +388,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
     url,
     origin,
     stop(closeActiveConnections = true) {
-      for (const fn of listeners) {
-        fn();
-      }
+      controller.dispose();
       server.stop(closeActiveConnections);
     },
   };

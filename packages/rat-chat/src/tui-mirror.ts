@@ -1,4 +1,13 @@
-import { canPushSnapshot, parseRequestUrl, readJsonBody } from "./http";
+import {
+  BRIDGE_CSP_HEADER,
+  canPushSnapshot,
+  jsonResponse as baseJsonResponse,
+  parseCookies,
+  parseRequestUrl,
+  readJsonBody,
+  securityHeaders as baseSecurityHeaders,
+} from "./http";
+import { timingSafeEqualStr } from "./service-auth";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -8,9 +17,6 @@ import { createAssetResolver } from "./assets";
 import type { ReplayTurn } from "./owner";
 import type { BridgeServer, ChatStateSnapshot } from "./server";
 import { stateSignature } from "./session-controller";
-
-const CSP_HEADER =
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'";
 
 export const MIRROR_UNAVAILABLE_STATUS = "Cannot read the TUI pane. It may be closed.";
 
@@ -368,14 +374,7 @@ export function sanitizeMirrorText(text: string): string {
 }
 
 function securityHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  return {
-    "Cache-Control": "no-store",
-    "Content-Security-Policy": CSP_HEADER,
-    "Referrer-Policy": "no-referrer",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    ...extra,
-  };
+  return baseSecurityHeaders(extra, BRIDGE_CSP_HEADER);
 }
 
 function jsonResponse(
@@ -383,31 +382,7 @@ function jsonResponse(
   body: unknown,
   extraHeaders: Record<string, string> = {},
 ): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: securityHeaders({
-      "Content-Type": "application/json; charset=utf-8",
-      ...extraHeaders,
-    }),
-  });
-}
-
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-function parseCookies(header: string | null): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
-  }
-  return out;
+  return baseJsonResponse(status, body, extraHeaders, BRIDGE_CSP_HEADER);
 }
 
 export interface MirrorBridgeOptions {
