@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PermissionOffer } from "@/api/types";
 import {
+  formatPermissionAnnouncement,
   formatPermissionTitle,
   nextPermissionOptionIndex,
   optionVariant,
@@ -22,6 +23,16 @@ describe("PermissionOffers helpers", () => {
     expect(formatPermissionTitle("  Run git status?  ")).toBe("Run git status?");
     expect(formatPermissionTitle("")).toBe("Permission requested");
     expect(formatPermissionTitle("   ")).toBe("Permission requested");
+  });
+
+  test("formatPermissionAnnouncement summarizes empty, single, and multiple requests", () => {
+    expect(formatPermissionAnnouncement([])).toBe("");
+    expect(formatPermissionAnnouncement([{ title: "Run tests" }])).toBe(
+      "Permission requested: Run tests",
+    );
+    expect(
+      formatPermissionAnnouncement([{ title: "Read file" }, { title: "Write file" }]),
+    ).toBe("2 permission requests pending. First: Read file");
   });
 
   test("nextPermissionOptionIndex wraps across Arrow, Home, and End keys", () => {
@@ -44,7 +55,7 @@ describe("PermissionOffers helpers", () => {
 });
 
 describe("PermissionOffers ARIA markup", () => {
-  test("renders nothing when there are no offers", () => {
+  test("keeps polite status live region mounted without a section when there are no offers", () => {
     const html = renderToStaticMarkup(
       createElement(PermissionOffers, {
         offers: [],
@@ -52,7 +63,10 @@ describe("PermissionOffers ARIA markup", () => {
         onRespond: () => {},
       }),
     );
-    expect(html).toBe("");
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain('aria-atomic="true"');
+    expect(html).not.toContain("<section");
   });
 
   test("links permission card, action group, and buttons to the title without conflicting role=alert", () => {
@@ -71,9 +85,11 @@ describe("PermissionOffers ARIA markup", () => {
     );
 
     expect(html).toContain("<section");
-    expect(html).toContain('aria-label="Permission request"');
+    expect(html).toContain('role="status"');
     expect(html).toContain('aria-live="polite"');
-    expect(html).toContain('aria-relevant="additions text"');
+    expect(html).toContain('aria-atomic="true"');
+    expect(html).toContain("Permission requested: Run `git status` in workspace?");
+    expect(html).toContain('aria-label="Permission request"');
     expect(html).not.toContain('role="alert"');
     expect(html).toContain('role="group"');
     expect(html).toContain('aria-hidden="true"');

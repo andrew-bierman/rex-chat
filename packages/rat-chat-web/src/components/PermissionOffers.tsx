@@ -32,6 +32,16 @@ export function formatPermissionTitle(title: string): string {
   return title.trim() || "Permission requested";
 }
 
+export function formatPermissionAnnouncement(
+  groups: ReadonlyArray<{ title: string }>,
+): string {
+  if (groups.length === 0) return "";
+  if (groups.length === 1) {
+    return `Permission requested: ${formatPermissionTitle(groups[0]!.title)}`;
+  }
+  return `${groups.length} permission requests pending. First: ${formatPermissionTitle(groups[0]!.title)}`;
+}
+
 export function nextPermissionOptionIndex(
   currentIndex: number,
   count: number,
@@ -61,7 +71,7 @@ export function PermissionOffers({
 }: PermissionOffersProps) {
   const baseId = useId();
   const groups = normalizeOffers(offers);
-  if (!groups.length) return null;
+  const liveAnnouncement = formatPermissionAnnouncement(groups);
 
   const handleActionClick = (
     event: MouseEvent<HTMLButtonElement>,
@@ -94,12 +104,15 @@ export function PermissionOffers({
       : `Permission requests (${groups.length})`;
 
   return (
-    <section
-      aria-label={regionLabel}
-      aria-live="polite"
-      aria-relevant="additions text"
-      className="mx-auto w-full max-w-3xl px-4 pb-2 space-y-2"
-    >
+    <>
+      <div aria-atomic="true" aria-live="polite" className="sr-only" role="status">
+        {liveAnnouncement}
+      </div>
+      {groups.length > 0 && (
+        <section
+          aria-label={regionLabel}
+          className="mx-auto w-full max-w-3xl px-4 pb-2 space-y-2"
+        >
       {groups.map((group, idx) => {
         const titleId = `${baseId}-permission-${idx}`;
         const title = formatPermissionTitle(group.title);
@@ -145,7 +158,9 @@ export function PermissionOffers({
             </ConfirmationRequest>
           </Confirmation>
         );
-      })}
-    </section>
+          })}
+        </section>
+      )}
+    </>
   );
 }
