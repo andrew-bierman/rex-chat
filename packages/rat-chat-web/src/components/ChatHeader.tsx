@@ -7,6 +7,7 @@ import {
   ChevronsUpDownIcon,
   CommandIcon,
   DownloadIcon,
+  EllipsisIcon,
   KeyboardIcon,
   MonitorIcon,
   MoonIcon,
@@ -147,16 +148,20 @@ export function ChatHeader({
           <SearchIcon className="size-3.5" />
         </Button>
         <Button
-          aria-label="Command palette (Ctrl/Cmd+Shift+P)"
           aria-pressed={paletteOpen}
-          className="hidden sm:inline-flex size-7 rounded-md"
+          className="size-8 sm:size-7 rounded-md"
           onClick={onTogglePalette}
           size="icon"
           title="Command palette (⌘⇧P / Ctrl+Shift+P)"
           type="button"
           variant={paletteOpen ? "secondary" : "ghost"}
         >
-          <CommandIcon className="size-3.5" />
+          <EllipsisIcon className="size-3.5 sm:hidden" />
+          <CommandIcon className="hidden size-3.5 sm:block" />
+          <span className="sr-only sm:hidden">More actions</span>
+          <span className="sr-only hidden sm:inline">
+            Command palette (Ctrl/Cmd+Shift+P)
+          </span>
         </Button>
         <Button
           aria-label={toolsExpanded ? "Collapse all tool & diff blocks (e)" : "Expand all tool & diff blocks (e)"}
@@ -176,7 +181,7 @@ export function ChatHeader({
         </Button>
         <Button
           aria-label="Export transcript as Markdown"
-          className="size-8 sm:size-7 rounded-md"
+          className="hidden sm:inline-flex size-7 rounded-md"
           disabled={!hasTurns}
           onClick={onExportMarkdown}
           size="icon"
@@ -211,7 +216,7 @@ export function ChatHeader({
         </Button>
         <Button
           aria-label={`Theme: ${mode}`}
-          className="size-8 sm:size-7 rounded-md"
+          className="hidden sm:inline-flex size-7 rounded-md"
           onClick={onCycleTheme}
           size="icon"
           title={`Theme: ${mode} (click to switch)`}
