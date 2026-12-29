@@ -5,15 +5,10 @@ import {
   ReasoningContent,
   ReasoningTrigger,
 } from "@/components/ai-elements/reasoning";
-import {
-  Tool,
-  ToolContent as AiToolContent,
-  ToolHeader,
-  ToolOutput,
-} from "@/components/ai-elements/tool";
 import { CheckIcon, CopyIcon, FileCode2Icon, Link2Icon } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { CopyButton } from "./CopyButton";
+import { DiffView } from "./DiffView";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 function CopyableUriPill({ label, uri }: { label?: string; uri?: string }) {
@@ -54,24 +49,10 @@ function CopyableUriPill({ label, uri }: { label?: string; uri?: string }) {
 }
 
 export function ToolContentDiff({ tool }: { tool: ToolContent }) {
-  const diffText = [tool.oldText, tool.newText].filter(Boolean).join("\n→\n");
-  return (
-    <Tool className="rat-glass-surface rounded-lg overflow-hidden" defaultOpen={Boolean(diffText)}>
-      <ToolHeader
-        state="output-available"
-        title={tool.path ? `Tool ${tool.type} · ${tool.path}` : `Tool ${tool.type}`}
-        type="tool-invocation"
-      />
-      {diffText && (
-        <AiToolContent>
-          <ToolOutput errorText={undefined} output={diffText} />
-        </AiToolContent>
-      )}
-    </Tool>
-  );
+  return <DiffView tool={tool} />;
 }
 
-export function RichBlockView({
+export const RichBlockView = memo(function RichBlockView({
   entry,
   isStreaming = false,
 }: {
@@ -104,7 +85,7 @@ export function RichBlockView({
       return (
         <div className="rat-glass-surface group/pre relative rounded-md">
           <CopyButton
-            className="absolute right-1.5 top-1.5 opacity-0 group-hover/pre:opacity-100 focus-visible:opacity-100 transition-opacity"
+            className="absolute right-1.5 top-1.5 opacity-100 sm:opacity-0 sm:group-hover/pre:opacity-100 focus-visible:opacity-100 transition-opacity"
             label="Copy tool output"
             text={block.text}
           />
@@ -171,4 +152,4 @@ export function RichBlockView({
       Unsupported content: {String(block.type)}
     </p>
   );
-}
+});

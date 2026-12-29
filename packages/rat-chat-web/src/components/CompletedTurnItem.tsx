@@ -29,11 +29,13 @@ export function extractTurnCopyText(turn: CompletedTurn, role: "user" | "assista
 export interface CompletedTurnItemProps {
   turn: CompletedTurn;
   index: number;
+  isFocused?: boolean;
 }
 
 export const CompletedTurnItem = memo(function CompletedTurnItem({
   turn,
   index,
+  isFocused = false,
 }: CompletedTurnItemProps) {
   const hasPrompt = Boolean(turn.prompt || (turn.content?.prompt?.length ?? 0) > 0);
   const hasReply = Boolean(turn.reply || (turn.content?.reply?.length ?? 0) > 0);
@@ -41,7 +43,12 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
   const assistantCopyText = hasReply ? extractTurnCopyText(turn, "assistant") : "";
 
   return (
-    <div className="flex flex-col gap-3 sm:gap-4">
+    <div
+      className={`flex flex-col gap-3 sm:gap-4 rounded-xl transition-shadow ${
+        isFocused ? "ring-2 ring-primary/50 ring-offset-2 ring-offset-background p-1.5 -m-1.5" : ""
+      }`}
+      data-turn-index={index}
+    >
       {hasPrompt && (
         <Message from="user">
           <MessageContent className="rat-glass-surface rounded-[10px] px-2.5 py-2 sm:px-3.5 sm:py-2.5 break-words [overflow-wrap:anywhere]">
@@ -61,7 +68,7 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
             ))}
           </MessageContent>
           {userCopyText && (
-            <MessageActions className="ml-auto opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <MessageActions className="ml-auto opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
               <CopyButton label="Copy prompt" text={userCopyText} />
             </MessageActions>
           )}
@@ -80,7 +87,7 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
             )}
           </MessageContent>
           {assistantCopyText && (
-            <MessageActions className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <MessageActions className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
               <CopyButton label="Copy response" text={assistantCopyText} />
             </MessageActions>
           )}

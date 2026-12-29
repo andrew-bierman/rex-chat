@@ -1,8 +1,8 @@
 import { MessageResponse } from "@/components/ai-elements/message";
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { type AnchorHTMLAttributes, useState } from "react";
+import { type AnchorHTMLAttributes, memo, useState } from "react";
 
-function InertUriLink({
+const InertUriLink = memo(function InertUriLink({
   href,
   children,
 }: AnchorHTMLAttributes<HTMLAnchorElement>) {
@@ -35,23 +35,28 @@ function InertUriLink({
       )}
     </button>
   );
-}
+});
+
+const MARKDOWN_COMPONENTS = {
+  a: InertUriLink,
+};
 
 export interface MarkdownMessageProps {
   text: string;
   className?: string;
 }
 
-export function MarkdownMessage({ text, className }: MarkdownMessageProps) {
+export const MarkdownMessage = memo(function MarkdownMessage({
+  text,
+  className,
+}: MarkdownMessageProps) {
   if (!text) return null;
   return (
     <MessageResponse
       className={className}
-      components={{
-        a: InertUriLink,
-      }}
+      components={MARKDOWN_COMPONENTS}
     >
       {text}
     </MessageResponse>
   );
-}
+});
