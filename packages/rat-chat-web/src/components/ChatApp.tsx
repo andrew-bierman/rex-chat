@@ -30,6 +30,11 @@ import { CommandPalette } from "./CommandPalette";
 import { CompletedTurnItem, extractTurnCopyText } from "./CompletedTurnItem";
 import { copyTextToClipboard } from "./CopyButton";
 import { LiveTurnView } from "./LiveTurnView";
+import {
+  CodeBlockPrefsContext,
+  DEFAULT_CODE_BLOCK_PREFS,
+  type CodeBlockPrefs,
+} from "./MarkdownCodeBlock";
 import { PermissionOffers } from "./PermissionOffers";
 import { ReconnectBanner } from "./ReconnectBanner";
 import { deriveReconnectBanner } from "./reconnect-state";
@@ -58,6 +63,13 @@ import {
 import { filterCompletedTurns } from "./transcript-search";
 import { TranscriptSearchBar } from "./TranscriptSearchBar";
 import { isEditableTarget, stepFocusedTurn } from "./turn-navigation";
+import {
+  formatDuration,
+  formatTokenCount,
+  loadStoredTurnDurations,
+  saveStoredTurnDurations,
+  summarizeSessionUsage,
+} from "./turn-metrics";
 import {
   computeTurnWindow,
   DEFAULT_TURN_WINDOW,
@@ -211,11 +223,26 @@ export function ChatApp() {
     generation: 0,
     expanded: null,
   });
+  const [codeBlockPrefs, setCodeBlockPrefs] = useState<CodeBlockPrefs>(
+    DEFAULT_CODE_BLOCK_PREFS,
+  );
+  const [turnDurations, setTurnDurations] = useState<Map<number, number>>(
+    () => new Map(),
+  );
+  const [liveTurnStartedAt, setLiveTurnStartedAt] = useState<number | null>(
+    null,
+  );
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const stateRef = useRef<ChatState | null>(null);
   const completedRef = useRef<CompletedTurn[]>([]);
   const sendRevisionRef = useRef<number | null>(null);
+  const activeTurnTimingRef = useRef<{
+    turnId: string | null;
+    startedAt: number;
+    baseCount: number;
+  } | null>(null);
+  const lastDurationSessionRef = useRef<string | null>(null);
   const uncertainRef = useRef(false);
   uncertainRef.current = uncertain;
 
@@ -505,6 +532,69 @@ export function ChatApp() {
     }));
   }, []);
 
+  const toggleCodeWordWrap = useCallback(() => {
+    setCodeBlockPrefs((prev) => ({
+      ...prev,
+      wordWrap: !prev.wordWrap,
+    }));
+  }, []);
+
+  // Load persisted turn durations once per session.
+  const currentSession = state?.session ?? null;
+  useEffect(() => {
+    if (currentSession === lastDurationSessionRef.current) return;
+    lastDurationSessionRef.current = currentSession;
+    setTurnDurations(loadStoredTurnDurations(currentSession));
+  }, [currentSession]);
+
+  // Track live turn start timestamp and freeze duration when the turn completes.
+  const isTurnRunning = Boolean(state?.turn?.active || state?.pending !== null);
+  const activeTurnId = state?.turn?.id ?? null;
+  useEffect(() => {
+    if (isTurnRunning) {
+      const current = activeTurnTimingRef.current;
+      if (!current) {
+        const now = Date.now();
+        activeTurnTimingRef.current = {
+          turnId: activeTurnId,
+          startedAt: now,
+          baseCount: completedTurns.length,
+        };
+        setLiveTurnStartedAt(now);
+      } else if (
+        activeTurnId &&
+        current.turnId &&
+        current.turnId !== activeTurnId
+      ) {
+        const now = Date.now();
+        activeTurnTimingRef.current = {
+          turnId: activeTurnId,
+          startedAt: now,
+          baseCount: completedTurns.length,
+        };
+        setLiveTurnStartedAt(now);
+      } else if (activeTurnId && !current.turnId) {
+        current.turnId = activeTurnId;
+      }
+      return;
+    }
+
+    const tracked = activeTurnTimingRef.current;
+    if (!tracked) return;
+    activeTurnTimingRef.current = null;
+    setLiveTurnStartedAt(null);
+    if (completedTurns.length > tracked.baseCount) {
+      const durationMs = Math.max(0, Date.now() - tracked.startedAt);
+      const turnIdx = completedTurns.length - 1;
+      setTurnDurations((prev) => {
+        const next = new Map(prev);
+        next.set(turnIdx, durationMs);
+        saveStoredTurnDurations(stateRef.current?.session, next);
+        return next;
+      });
+    }
+  }, [isTurnRunning, activeTurnId, completedTurns.length]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const inEditable = isEditableTarget(event.target);
@@ -591,6 +681,9 @@ export function ChatApp() {
       } else if (event.key === "e") {
         event.preventDefault();
         toggleAllToolBlocks();
+      } else if (event.key === "w") {
+        event.preventDefault();
+        toggleCodeWordWrap();
       } else if (event.key === "?") {
         event.preventDefault();
         setShortcutsOpen((prev) => !prev);
@@ -607,6 +700,7 @@ export function ChatApp() {
     stepTurn,
     stepToolTurn,
     toggleAllToolBlocks,
+    toggleCodeWordWrap,
   ]);
 
   const liveTurn = useMemo(
@@ -711,6 +805,22 @@ export function ChatApp() {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
   }, []);
 
+  const sessionUsage = useMemo(
+    () => summarizeSessionUsage(completedTurns, turnDurations),
+    [completedTurns, turnDurations],
+  );
+  const sessionTokenTitle = useMemo(() => {
+    if (sessionUsage.totalTokens <= 0) return "";
+    const parts = [
+      `prompt ${formatTokenCount(sessionUsage.promptTokens)}`,
+      `output ${formatTokenCount(sessionUsage.outputTokens)}`,
+    ];
+    if (sessionUsage.timedTurns > 0) {
+      parts.push(`timed ${formatDuration(sessionUsage.totalDurationMs)}`);
+    }
+    return `Estimated session usage: ${parts.join(" · ")}`;
+  }, [sessionUsage]);
+
   const emptyCopy = emptyStateCopy(state !== null, localNotice);
   const statusText = uncertain
     ? localNotice
@@ -731,6 +841,7 @@ export function ChatApp() {
 
   return (
     <TooltipProvider>
+      <CodeBlockPrefsContext.Provider value={codeBlockPrefs}>
       <ToolBlockControlContext.Provider value={toolControl}>
         <div className="flex h-dvh flex-col overflow-x-hidden bg-background text-foreground">
           <ChatHeader
@@ -761,6 +872,8 @@ export function ChatApp() {
             paletteOpen={paletteOpen}
             searchOpen={searchOpen}
             session={state?.session}
+            sessionTokens={sessionUsage.totalTokens}
+            sessionTokenTitle={sessionTokenTitle}
             shortcutsOpen={shortcutsOpen}
             statusText={statusText}
             toolsExpanded={Boolean(toolControl.expanded)}
@@ -865,6 +978,7 @@ export function ChatApp() {
 
             {windowedSlice.visibleItems.map(({ turn, index: idx }) => (
               <CompletedTurnItem
+                durationMs={turnDurations.get(idx) ?? null}
                 index={idx}
                 isFocused={focusedTurn === idx}
                 key={`turn-${idx}`}
@@ -885,7 +999,12 @@ export function ChatApp() {
               </Message>
             )}
 
-            {liveTurn && <LiveTurnView liveTurn={liveTurn} />}
+            {liveTurn && (
+              <LiveTurnView
+                liveTurn={liveTurn}
+                startedAt={liveTurnStartedAt}
+              />
+            )}
           </ConversationContent>
           <ConversationScrollButton className="rat-glass-surface" />
         </Conversation>
@@ -916,6 +1035,7 @@ export function ChatApp() {
 
         <CommandPalette
           canStop={Boolean(state?.turn?.active && !state.turn.stopping)}
+          codeWordWrap={codeBlockPrefs.wordWrap}
           hasTurns={completedTurns.length > 0}
           onClose={() => setPaletteOpen(false)}
           onCopyLatestReply={handleCopyLatestReply}
@@ -930,6 +1050,7 @@ export function ChatApp() {
             requestAnimationFrame(() => searchInputRef.current?.focus());
           }}
           onStopTurn={handleStop}
+          onToggleCodeWordWrap={toggleCodeWordWrap}
           onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
           onToggleToolsExpanded={toggleAllToolBlocks}
           open={paletteOpen}
@@ -943,6 +1064,7 @@ export function ChatApp() {
         />
         </div>
       </ToolBlockControlContext.Provider>
+      </CodeBlockPrefsContext.Provider>
     </TooltipProvider>
   );
 }
