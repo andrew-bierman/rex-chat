@@ -1,13 +1,13 @@
 import {
   BRIDGE_CSP_HEADER,
-  canPushSnapshot,
+  createBridgeSseResponse,
+  isBridgeApiAuthorized,
   jsonResponse as baseJsonResponse,
-  parseCookies,
   parseRequestUrl,
   readJsonBody,
   securityHeaders as baseSecurityHeaders,
+  serveBridgeAsset,
 } from "./http";
-import { timingSafeEqualStr } from "./service-auth";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -224,54 +224,62 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
         "--unwrap",
       ]);
 
-      let title = this.agent ? `${this.agent} · ${this.blockId}` : this.blockId;
-      try {
-        const titleBody = JSON.stringify({
-          session_id: this.sessionId,
-          block_id: this.blockId,
-          flavor: "com.superlogical.terminal",
-          method: "title",
-          params: {},
-        });
-        const titleRaw = await runProcess(
+      const titleBody = JSON.stringify({
+        session_id: this.sessionId,
+        block_id: this.blockId,
+        flavor: "com.superlogical.terminal",
+        method: "title",
+        params: {},
+      });
+      const statusBody = JSON.stringify({
+        session_id: this.sessionId,
+        block_id: this.blockId,
+        flavor: "com.superlogical.terminal",
+        method: "program_status",
+        params: {},
+      });
+
+      const [titleRes, statusRes] = await Promise.allSettled([
+        runProcess(
           rex,
           ["api", "call", "--session", this.sessionId, "block.method", "-"],
           titleBody,
           2000,
-        );
-        const parsedTitle = JSON.parse(titleRaw) as { title?: unknown };
-        if (typeof parsedTitle.title === "string" && parsedTitle.title.trim()) {
-          title = parsedTitle.title.trim();
-        }
-      } catch {
-        // Ignore title lookup failures
-      }
-
-      let busy = false;
-      try {
-        const statusBody = JSON.stringify({
-          session_id: this.sessionId,
-          block_id: this.blockId,
-          flavor: "com.superlogical.terminal",
-          method: "program_status",
-          params: {},
-        });
-        const statusRaw = await runProcess(
+        ),
+        runProcess(
           rex,
           ["api", "call", "--session", this.sessionId, "block.method", "-"],
           statusBody,
           2000,
-        );
-        const parsedStatus = JSON.parse(statusRaw) as { statuses?: Array<{ status?: unknown }> };
-        if (Array.isArray(parsedStatus.statuses)) {
-          busy = parsedStatus.statuses.some(
-            (s) =>
-              typeof s?.status === "string" &&
-              /working|running|busy|thinking/i.test(s.status),
-          );
+        ),
+      ]);
+
+      let title = this.agent ? `${this.agent} · ${this.blockId}` : this.blockId;
+      if (titleRes.status === "fulfilled") {
+        try {
+          const parsedTitle = JSON.parse(titleRes.value) as { title?: unknown };
+          if (typeof parsedTitle.title === "string" && parsedTitle.title.trim()) {
+            title = parsedTitle.title.trim();
+          }
+        } catch {
+          // Ignore title parse failures
         }
-      } catch {
-        // Ignore status lookup failures
+      }
+
+      let busy = false;
+      if (statusRes.status === "fulfilled") {
+        try {
+          const parsedStatus = JSON.parse(statusRes.value) as { statuses?: Array<{ status?: unknown }> };
+          if (Array.isArray(parsedStatus.statuses)) {
+            busy = parsedStatus.statuses.some(
+              (s) =>
+                typeof s?.status === "string" &&
+                /working|running|busy|thinking/i.test(s.status),
+            );
+          }
+        } catch {
+          // Ignore status parse failures
+        }
       }
 
       return {
@@ -518,32 +526,8 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
     req: Request,
     url: URL,
     allowQueryToken: boolean,
-    allowCookie = false,
   ): { ok: true } | { ok: false; status: 401 | 403; error: string } {
-    const headerToken = req.headers.get("x-rat-token");
-    const panelHeader = req.headers.get("x-rat-panel");
-    const queryToken = allowQueryToken ? url.searchParams.get("token") : null;
-    const cookies = allowCookie ? parseCookies(req.headers.get("cookie")) : {};
-    const cookieToken = cookies.rat_panel ?? null;
-
-    if (allowQueryToken && queryToken !== null) {
-      if (!timingSafeEqualStr(queryToken, token)) {
-        return { ok: false, status: 401, error: "Invalid token." };
-      }
-      return { ok: true };
-    }
-
-    const effectiveToken = headerToken ?? (allowCookie ? cookieToken : null);
-    if (!effectiveToken || !timingSafeEqualStr(effectiveToken, token)) {
-      return { ok: false, status: 401, error: "Missing or invalid X-Rat-Token." };
-    }
-    if (allowCookie && !headerToken && !allowQueryToken && panelHeader !== "1") {
-      return { ok: false, status: 403, error: "Missing X-Rat-Panel header." };
-    }
-    if (headerToken && panelHeader !== "1") {
-      return { ok: false, status: 403, error: "Missing X-Rat-Panel header." };
-    }
-    return { ok: true };
+    return isBridgeApiAuthorized(req, url, token, allowQueryToken);
   }
 
   const server = Bun.serve({
@@ -560,109 +544,31 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
       const pathname = url.pathname;
 
       if (pathname === "/api/state" && req.method === "GET") {
-        const auth = isApiAuthorized(req, url, false, true);
+        const auth = isApiAuthorized(req, url, false);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
         await syncFromTranscript().catch(() => {});
         return jsonResponse(200, snapshot());
       }
 
       if (pathname === "/api/events" && req.method === "GET") {
-        const auth = isApiAuthorized(req, url, true, true);
+        const auth = isApiAuthorized(req, url, true);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
 
-        let closed = false;
-        let pollTimer: ReturnType<typeof setTimeout> | null = null;
-        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-        let wakeResolve: (() => void) | null = null;
-
-        const cleanup = () => {
-          if (closed) return;
-          closed = true;
-          if (pollTimer) clearTimeout(pollTimer);
-          if (keepaliveTimer) clearInterval(keepaliveTimer);
-          listeners.delete(onNotify);
-          if (wakeResolve) {
-            wakeResolve();
-            wakeResolve = null;
-          }
-        };
-        const onNotify = () => {
-          if (wakeResolve) {
-            wakeResolve();
-            wakeResolve = null;
-          }
-        };
-        listeners.add(onNotify);
-        req.signal.addEventListener("abort", cleanup);
-
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            let lastSig = "";
-            const pushSnapshot = () => {
-              if (closed || !canPushSnapshot(controller)) return;
-              const snap = snapshot();
-              const sig = stateSignature(snap);
-              if (sig !== lastSig) {
-                lastSig = sig;
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
-              }
-            };
-
-            keepaliveTimer = setInterval(() => {
-              if (closed) return;
-              try {
-                controller.enqueue(encoder.encode(": keepalive\n\n"));
-              } catch {
-                cleanup();
-              }
-            }, keepaliveMs);
-
-            const loop = async () => {
-              while (!closed) {
-                await syncFromTranscript().catch(() => {});
-                pushSnapshot();
-                if (closed) break;
-                const delay = pending !== null ? activePollMs : idlePollMs;
-                await new Promise<void>((resolve) => {
-                  wakeResolve = resolve;
-                  pollTimer = setTimeout(() => {
-                    wakeResolve = null;
-                    resolve();
-                  }, delay);
-                });
-                if (pollTimer) {
-                  clearTimeout(pollTimer);
-                  pollTimer = null;
-                }
-              }
-            };
-
-            void loop().catch(() => {
-              cleanup();
-              try {
-                controller.close();
-              } catch {
-                // ignore
-              }
-            });
+        return createBridgeSseResponse(req, {
+          keepaliveMs,
+          sync: () => syncFromTranscript(),
+          getSnapshot: snapshot,
+          getSignature: stateSignature,
+          getPollMs: () => (pending !== null ? activePollMs : idlePollMs),
+          subscribe: (fn) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
           },
-          cancel() {
-            cleanup();
-          },
-        });
-
-        return new Response(stream, {
-          status: 200,
-          headers: securityHeaders({
-            "Content-Type": "text/event-stream; charset=utf-8",
-            Connection: "keep-alive",
-          }),
         });
       }
 
       if (pathname === "/api/send" && req.method === "POST") {
-        const auth = isApiAuthorized(req, url, false, true);
+        const auth = isApiAuthorized(req, url, false);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
 
         let payload: Record<string, unknown>;
@@ -681,6 +587,9 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         const clean = sanitizeMirrorText(payload.text);
         if (clean.trim().length === 0) {
           return jsonResponse(400, { error: "Enter a message." });
+        }
+        if (pending !== null || turnActive) {
+          return jsonResponse(409, { error: "The live TUI is busy or a previous send is still pending." });
         }
 
         inputs += 1;
@@ -725,7 +634,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
       }
 
       if (pathname === "/api/stop" && req.method === "POST") {
-        const auth = isApiAuthorized(req, url, false, true);
+        const auth = isApiAuthorized(req, url, false);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
         try {
           stops += 1;
@@ -735,6 +644,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
           status = "Interrupt sent to live TUI";
           submission = "stopped";
           pending = null;
+          turnActive = false;
           revision += 1;
           notifyListeners();
           return jsonResponse(202, snapshot());
@@ -746,7 +656,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
       }
 
       if (pathname === "/api/focus" && req.method === "POST") {
-        const auth = isApiAuthorized(req, url, false, true);
+        const auth = isApiAuthorized(req, url, false);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
         try {
           await transport.focusTarget();
@@ -762,43 +672,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         return jsonResponse(404, { error: "Not found." });
       }
 
-      if (req.method !== "GET" && req.method !== "HEAD") {
-        return new Response("Method Not Allowed", { status: 405, headers: securityHeaders() });
-      }
-
-      if (pathname === "/favicon.ico") {
-        return new Response(null, { status: 204, headers: securityHeaders() });
-      }
-
-      if (pathname === "/") {
-        const queryToken = url.searchParams.get("token");
-        const headerToken = req.headers.get("x-rat-token");
-        const cookies = parseCookies(req.headers.get("cookie"));
-        const provided = queryToken ?? headerToken ?? cookies.rat_panel ?? null;
-        if (!provided || !timingSafeEqualStr(provided, token)) {
-          return new Response("Unauthorized", { status: 401, headers: securityHeaders() });
-        }
-        const asset = resolveAsset("/");
-        if (!asset) {
-          return new Response("Not Found", { status: 404, headers: securityHeaders() });
-        }
-        return new Response(req.method === "HEAD" ? null : (asset.body as BodyInit), {
-          status: 200,
-          headers: securityHeaders({
-            "Content-Type": asset.mime,
-            "Set-Cookie": `rat_panel=${token}; Path=/; HttpOnly; SameSite=Strict`,
-          }),
-        });
-      }
-
-      const asset = resolveAsset(pathname);
-      if (!asset) {
-        return new Response("Not Found", { status: 404, headers: securityHeaders() });
-      }
-      return new Response(req.method === "HEAD" ? null : (asset.body as BodyInit), {
-        status: 200,
-        headers: securityHeaders({ "Content-Type": asset.mime }),
-      });
+      return serveBridgeAsset(req, pathname, url, token, resolveAsset);
     },
   });
 

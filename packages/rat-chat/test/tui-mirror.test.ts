@@ -4,6 +4,7 @@ import type { ChatStateSnapshot } from "../src/server";
 import {
   parseTerminalCaptureToHistory,
   MIRROR_UNAVAILABLE_STATUS,
+  sanitizeMirrorText,
   startMirrorBridgeServer,
   stripAnsi,
   type MirrorTranscript,
@@ -331,6 +332,72 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     await new Promise((r) => setTimeout(r, 30));
     // The interrupt follows the paste, so it also clears the text it left behind.
     expect(typed).toEqual(["paste:delete it all", "interrupt"]);
-    expect([stopped.pending, stopped.submission]).toEqual([null, "stopped"]);
+    expect([stopped.pending, stopped.submission, stopped.turn]).toEqual([null, "stopped", null]);
+  });
+
+  test("rejects concurrent /api/send while a turn is active or pending and clears turn on /api/stop", async () => {
+    let busy = false;
+    const pasted: string[] = [];
+    const bridge = await startMirrorBridgeServer({
+      transport: {
+        paste: async (text) => void pasted.push(text),
+        pressEnter: async () => {},
+        sendInterrupt: async () => {
+          busy = false;
+        },
+        focusTarget: async () => {},
+        readTranscript: async () => ({
+          title: "T",
+          agent: "agy",
+          rawText: "❯ hi\nhello\n",
+          busy,
+        }),
+      },
+      enterDelayMs: 0,
+    });
+    cleanups.push(() => bridge.stop(true));
+    const headers = { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1", "Content-Type": "application/json" };
+
+    const firstState = (await (await fetch(`${bridge.origin}/api/state`, { headers })).json()) as ChatStateSnapshot;
+    const firstSend = await fetch(`${bridge.origin}/api/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "first", revision: firstState.revision }),
+    });
+    expect(firstSend.status).toBe(202);
+    const afterFirst = (await firstSend.json()) as ChatStateSnapshot;
+    expect(afterFirst.turn?.active).toBe(true);
+
+    // Concurrent send with the updated revision must be rejected with 409 while pending/active.
+    const secondSend = await fetch(`${bridge.origin}/api/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "second", revision: afterFirst.revision }),
+    });
+    expect(secondSend.status).toBe(409);
+    expect(pasted).toEqual(["first"]);
+
+    // /api/stop clears turnActive and sets submission to "stopped".
+    const stopRes = await fetch(`${bridge.origin}/api/stop`, { method: "POST", headers });
+    expect(stopRes.status).toBe(202);
+    const stoppedSnap = (await stopRes.json()) as ChatStateSnapshot;
+    expect(stoppedSnap.turn).toBeNull();
+    expect(stoppedSnap.pending).toBeNull();
+    expect(stoppedSnap.submission).toBe("stopped");
+  });
+
+  test("parseTerminalCaptureToHistory handles empty captures and alternate prompt markers, and sanitizeMirrorText strips control chars", () => {
+    expect(parseTerminalCaptureToHistory("   \r\n\t  ")).toEqual({
+      history: [],
+      trailingUserPrompt: null,
+    });
+    const multi = parseTerminalCaptureToHistory("You: ask 1\r\nans 1\r\nUser: ask 2\r\nans 2\r\n› ask 3\r\n");
+    expect(multi.history).toEqual([
+      { prompt: "ask 1", reply: "ans 1" },
+      { prompt: "ask 2", reply: "ans 2" },
+    ]);
+    expect(multi.trailingUserPrompt).toBe("ask 3");
+
+    expect(sanitizeMirrorText("hi\x00\x07\x7f\x9b\tthere\r\nline 2  \n")).toBe("hi\tthere\nline 2");
   });
 });

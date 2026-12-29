@@ -3,15 +3,15 @@ import crypto from "node:crypto";
 import { createAssetResolver } from "./assets";
 import {
   BRIDGE_CSP_HEADER,
-  canPushSnapshot,
+  createBridgeSseResponse,
+  isBridgeApiAuthorized,
   jsonResponse as baseJsonResponse,
-  parseCookies,
   parseRequestUrl,
   readJsonBody,
   securityHeaders as baseSecurityHeaders,
+  serveBridgeAsset,
 } from "./http";
 import { OwnerClient, RICH_REQUEST_LIMIT, type DiscoverResult, type ReplayTurn, type TurnSnapshot } from "./owner";
-import { timingSafeEqualStr } from "./service-auth";
 import { OwnerSessionController, stateSignature } from "./session-controller";
 
 export interface OfferItem {
@@ -117,27 +117,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
     url: URL,
     allowQueryToken: boolean,
   ): { ok: true } | { ok: false; status: 401 | 403; error: string } {
-    const headerToken = req.headers.get("x-rat-token");
-    const panelHeader = req.headers.get("x-rat-panel");
-    const queryToken = allowQueryToken ? url.searchParams.get("token") : null;
-    const cookies = parseCookies(req.headers.get("cookie"));
-    const cookieToken = cookies.rat_panel ?? null;
-
-    if (allowQueryToken && queryToken !== null) {
-      if (!timingSafeEqualStr(queryToken, token)) {
-        return { ok: false, status: 401, error: "Invalid token." };
-      }
-      return { ok: true };
-    }
-
-    const tokenCandidate = headerToken ?? cookieToken;
-    if (!tokenCandidate || !timingSafeEqualStr(tokenCandidate, token)) {
-      return { ok: false, status: 401, error: "Missing or invalid X-Rat-Token." };
-    }
-    if (!allowQueryToken && panelHeader !== "1") {
-      return { ok: false, status: 403, error: "Missing X-Rat-Panel header." };
-    }
-    return { ok: true };
+    return isBridgeApiAuthorized(req, url, token, allowQueryToken);
   }
 
   const server = Bun.serve({
@@ -168,107 +148,13 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         const auth = isApiAuthorized(req, url, true);
         if (!auth.ok) return jsonResponse(auth.status, { error: auth.error });
 
-        let closed = false;
-        let pollTimer: ReturnType<typeof setTimeout> | null = null;
-        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-        let wakeResolve: (() => void) | null = null;
-        let unsubscribe: (() => void) | null = null;
-
-        const cleanup = () => {
-          if (closed) return;
-          closed = true;
-          if (pollTimer) clearTimeout(pollTimer);
-          if (keepaliveTimer) clearInterval(keepaliveTimer);
-          if (unsubscribe) {
-            unsubscribe();
-            unsubscribe = null;
-          }
-          if (wakeResolve) {
-            wakeResolve();
-            wakeResolve = null;
-          }
-        };
-
-        const onNotify = () => {
-          if (wakeResolve) {
-            wakeResolve();
-            wakeResolve = null;
-          }
-        };
-
-        unsubscribe = controller.subscribe(onNotify);
-        req.signal.addEventListener("abort", cleanup);
-
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream<Uint8Array>({
-          start(streamController) {
-            let lastSig = "";
-
-            const pushSnapshot = () => {
-              if (closed || !canPushSnapshot(streamController)) return;
-              const snap = controller.snapshot();
-              const sig = stateSignature(snap);
-              if (sig !== lastSig) {
-                lastSig = sig;
-                streamController.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
-              }
-            };
-
-            keepaliveTimer = setInterval(() => {
-              if (closed) return;
-              try {
-                streamController.enqueue(encoder.encode(": keepalive\n\n"));
-              } catch {
-                cleanup();
-              }
-            }, keepaliveMs);
-
-            const loop = async () => {
-              while (!closed) {
-                try {
-                  await controller.sync();
-                } catch {
-                  // Keep the stream alive. A lost owner changes the state too,
-                  // so the client still needs the snapshot below.
-                }
-                pushSnapshot();
-                if (closed) break;
-                const snap = controller.snapshot();
-                const delay = snap.turn?.active || snap.pending !== null ? activePollMs : idlePollMs;
-                await new Promise<void>((resolve) => {
-                  wakeResolve = resolve;
-                  pollTimer = setTimeout(() => {
-                    wakeResolve = null;
-                    resolve();
-                  }, delay);
-                });
-                if (pollTimer) {
-                  clearTimeout(pollTimer);
-                  pollTimer = null;
-                }
-              }
-            };
-
-            void loop().catch(() => {
-              cleanup();
-              try {
-                streamController.close();
-              } catch {
-                // ignore
-              }
-            });
-          },
-          cancel() {
-            cleanup();
-          },
-        });
-
-        return new Response(stream, {
-          status: 200,
-          headers: securityHeaders({
-            "Content-Type": "text/event-stream; charset=utf-8",
-            Connection: "keep-alive",
-          }),
+        return createBridgeSseResponse(req, {
+          keepaliveMs,
+          sync: () => controller.sync(),
+          getSnapshot: () => controller.snapshot(),
+          getSignature: stateSignature,
+          getPollMs: (snap) => (snap.turn?.active || snap.pending !== null ? activePollMs : idlePollMs),
+          subscribe: (fn) => controller.subscribe(fn),
         });
       }
 
@@ -338,43 +224,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         return jsonResponse(404, { error: "Not found." });
       }
 
-      // Static asset serving (GET/HEAD)
-      if (req.method !== "GET" && req.method !== "HEAD") {
-        return new Response("Method Not Allowed", { status: 405, headers: securityHeaders() });
-      }
-
-      if (pathname === "/") {
-        const queryToken = url.searchParams.get("token");
-        const headerToken = req.headers.get("x-rat-token");
-        const cookies = parseCookies(req.headers.get("cookie"));
-        const cookieToken = cookies.rat_panel ?? null;
-        const provided = queryToken ?? headerToken ?? cookieToken;
-        if (!provided || !timingSafeEqualStr(provided, token)) {
-          return new Response("Unauthorized", { status: 401, headers: securityHeaders() });
-        }
-        const asset = resolveAsset("/");
-        if (!asset) {
-          return new Response("Not Found", { status: 404, headers: securityHeaders() });
-        }
-        const headers = securityHeaders({
-          "Content-Type": asset.mime,
-          "Set-Cookie": `rat_panel=${token}; Path=/; HttpOnly; SameSite=Strict`,
-        });
-        return new Response(req.method === "HEAD" ? null : (asset.body as BodyInit), { status: 200, headers });
-      }
-
-      if (pathname === "/favicon.ico") {
-        return new Response(null, { status: 204, headers: securityHeaders() });
-      }
-
-      const asset = resolveAsset(pathname);
-      if (!asset) {
-        return new Response("Not Found", { status: 404, headers: securityHeaders() });
-      }
-      return new Response(req.method === "HEAD" ? null : (asset.body as BodyInit), {
-        status: 200,
-        headers: securityHeaders({ "Content-Type": asset.mime }),
-      });
+      return serveBridgeAsset(req, pathname, url, token, resolveAsset);
     },
   });
 
