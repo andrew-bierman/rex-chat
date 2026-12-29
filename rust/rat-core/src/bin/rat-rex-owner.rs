@@ -509,9 +509,7 @@ fn respond(mut stream: UnixStream, owner: &Owner) -> Result<()> {
             limit,
         }) => match owner.handle_replay(cursor, rich, limit) {
             Ok(raw_reply) => writer.write_all(&raw_reply)?,
-            Err(error) => {
-                serde_json::to_writer(&mut writer, &json!({"error": error.to_string()}))?
-            }
+            Err(error) => serde_json::to_writer(&mut writer, &json!({"error": error.to_string()}))?,
         },
         Ok(request) => {
             let reply = match owner.handle(request) {
