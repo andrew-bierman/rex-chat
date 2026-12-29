@@ -104,7 +104,7 @@ echo "PASS: doctor rejected a pane outside the configured socket"
 expect_blocked() {
   local session=$1 anchor_block=$2 mode=$3 result
   shift 3
-  result=$(rx do -s "$session" -b "$anchor_block" "rat_terminal_app_$mode" "$@" --json)
+  result=$(rx "do" -s "$session" -b "$anchor_block" "rat_terminal_app_$mode" "$@" --json)
   assert_pane "$session" "$(jq -er '.block_ids[0]' <<< "$result")" 'authoritative native host-window binding'
 }
 
