@@ -510,6 +510,33 @@ describe("Live TUI Mirror (tui-mirror)", () => {
       },
     ]);
     expect(parsedBare.trailingUserPrompt).toBe("Second bare prompt");
+
+    // 4. Empty boxed composer alone does not trigger prompt parsing, and single-line ```inline``` code does not leave a fence open
+    const splashOnly = [
+      "Welcome to TUI",
+      "╭──────────────────────╮",
+      "│ >                    │",
+      "╰──────────────────────╯",
+      "footer info",
+    ].join("\n");
+    const parsedSplash = parseTerminalCaptureToHistory(splashOnly);
+    expect(parsedSplash.trailingUserPrompt).toBeNull();
+    expect(parsedSplash.history).toEqual([
+      { prompt: "(terminal)", reply: splashOnly },
+    ]);
+
+    const inlineTicks = [
+      "❯ Run command",
+      "```echo hi```",
+      "❯ Second prompt",
+      "Second reply",
+    ].join("\n");
+    const parsedInline = parseTerminalCaptureToHistory(inlineTicks);
+    expect(parsedInline.trailingUserPrompt).toBeNull();
+    expect(parsedInline.history).toEqual([
+      { prompt: "Run command", reply: "```echo hi```" },
+      { prompt: "Second prompt", reply: "Second reply" },
+    ]);
   });
 
   test("parseCliArgs parses --server/-S and RexTerminalMirrorTransport forwards -S and caches pane title", async () => {

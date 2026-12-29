@@ -24,9 +24,10 @@ const STRONG_PROMPT_RE = /^\s*(?:❯|›|You:|User:|Human:)\s+(.+)$/;
 // Bare ASCII `>` prompt (used by some simple TUI harnesses, but also Markdown blockquotes).
 const BARE_GT_PROMPT_RE = /^>\s+(.+)$/;
 // Boxed TUI prompt line (e.g. `│ > Fix the bug │`, `┃ ❯ Explain this ┃`).
-const BOXED_PROMPT_RE = /^\s*[│┃]\s*(?:❯|›|>|You:|User:|Human:)\s+(.+?)\s*(?:[│┃]\s*)?$/;
+// Exclude box-border chars from the captured text so empty boxed composers (`│ > │`) never match.
+const BOXED_PROMPT_RE = /^\s*[│┃]\s*(?:❯|›|>|You:|User:|Human:)\s+([^\s│┃][^│┃]*?)\s*(?:[│┃]\s*)?$/;
 // Continuation line inside a boxed TUI prompt (`│   wrapped text │`).
-const BOXED_CONTINUATION_RE = /^\s*[│┃]\s{2,}(.+?)\s*(?:[│┃]\s*)?$/;
+const BOXED_CONTINUATION_RE = /^\s*[│┃]\s{2,}([^\s│┃][^│┃]*?)\s*(?:[│┃]\s*)?$/;
 // Markdown code fence opener/closer (``` or ~~~).
 const CODE_FENCE_RE = /^\s*(`{3,}|~{3,})/;
 
@@ -67,6 +68,12 @@ function updateFence(tracker: FenceTracker, line: string): boolean {
   const fence = match[1]!;
   const ch = fence[0]!;
   if (tracker.markerChar === null) {
+    const rest = line.slice(match[0].length);
+    // CommonMark §4.5: backtick info strings cannot contain backticks, so
+    // single-line ```inline``` spans never open an unclosed code block.
+    if (ch === "`" && rest.includes("`")) {
+      return false;
+    }
     tracker.markerChar = ch;
     tracker.markerLen = fence.length;
     return true;
