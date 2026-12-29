@@ -406,6 +406,52 @@ describe("rat-service live multi-session discovery & controls", () => {
     expect(createRes.status).toBe(201);
     const created = (await createRes.json()) as CreateSessionResponse;
     expect(created.session.acp_session_id).toBe("acp-spawned-1");
+
+    // Rejects invalid cwd with 400 and leaves no ghost session
+    const badCwdRes = await fetch(`${svc.url}/v1/sessions`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ preset_id: "mock-acp", cwd: path.join(root, "does-not-exist") }),
+    });
+    expect(badCwdRes.status).toBe(400);
+
+    const listAfterBadCwd = (await (await fetch(`${svc.url}/v1/sessions`, { headers: authHeaders })).json()) as SessionListResponse;
+    expect(listAfterBadCwd.sessions.length).toBe(2);
+  });
+
+  test("cleans up stateDir and leaves no ghost session when owner spawn fails", async () => {
+    const root = makeTempStateDir("live-svc-fail");
+    const sessionsDir = path.join(root, "sessions");
+    const configPath = path.join(root, "service.json");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const svc = await startChatService({
+      sessionsDir,
+      configPath,
+      presets: [{ id: "mock-acp", label: "Mock ACP", command: ["/usr/bin/true"] }],
+      spawnOwner: async () => {
+        throw new Error("boom");
+      },
+    });
+    cleanups.push(() => svc.stop(true));
+
+    const authHeaders = {
+      Authorization: `Bearer ${svc.token}`,
+      "Content-Type": "application/json",
+    };
+
+    const createRes = await fetch(`${svc.url}/v1/sessions`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ preset_id: "mock-acp" }),
+    });
+    expect(createRes.status).toBe(503);
+
+    const listRes = await fetch(`${svc.url}/v1/sessions`, { headers: authHeaders });
+    const list = (await listRes.json()) as SessionListResponse;
+    expect(list.sessions).toEqual([]);
+    expect(fs.readdirSync(sessionsDir)).toEqual([]);
   });
 });
 
