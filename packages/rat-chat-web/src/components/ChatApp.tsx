@@ -401,19 +401,25 @@ export function ChatApp() {
     [visibleTurns],
   );
 
-  // Seed prompt history from localStorage + completed user turns.
+  // Seed prompt history once per session from localStorage, then append new turns.
   const storageKey = promptHistoryStorageKey(state?.session);
+  const lastSeededKeyRef = useRef<string | null>(null);
+  const lastSeededTurnCountRef = useRef(0);
   useEffect(() => {
-    const stored = loadStoredPromptHistory(storageKey);
-    const fromTurns = completedTurns
+    const isNewKey = lastSeededKeyRef.current !== storageKey;
+    const stored = isNewKey ? loadStoredPromptHistory(storageKey) : [];
+    const newTurns = isNewKey
+      ? completedTurns
+      : completedTurns.slice(lastSeededTurnCountRef.current);
+    lastSeededKeyRef.current = storageKey;
+    lastSeededTurnCountRef.current = completedTurns.length;
+    const fromTurns = newTurns
       .map((turn) => extractTurnCopyText(turn, "user"))
       .filter((user): user is string => Boolean(user && user.trim()));
     if (stored.length === 0 && fromTurns.length === 0) return;
     setPromptHistory((prev) => {
-      const merged = mergePromptEntries(stored, [
-        ...fromTurns,
-        ...prev.entries,
-      ]);
+      const base = isNewKey ? stored : prev.entries;
+      const merged = mergePromptEntries(base, fromTurns);
       if (
         merged.length === prev.entries.length &&
         merged.every((entry, idx) => entry === prev.entries[idx])
