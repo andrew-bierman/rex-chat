@@ -67,7 +67,7 @@ function resolveReference(typed: string, baseDir?: string): { path: string } | {
     try {
       return { path: path.resolve(fileURLToPath(input)) };
     } catch {
-      // Another host, an escaped "/", or a broken percent escape.
+      // Another host or an escaped "/".
       return { error: `File reference is not a valid file URI: ${typed}` };
     }
   }
