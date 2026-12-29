@@ -557,4 +557,18 @@ describe("rat-service failure handling", () => {
       token: rotated.token,
     });
   });
+
+  test("rejects traversal and separator characters in session id routes with 400", async () => {
+    const root = makeTempStateDir("svc-sid");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const svc = await liveService(root);
+    cleanups.push(() => svc.stop(true));
+
+    const headers = { Authorization: `Bearer ${svc.token}` };
+    for (const badId of ["a%2Fb", "a%5Cb", "a%00b"]) {
+      const res = await fetch(`${svc.url}/v1/sessions/${badId}/state`, { headers });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe("Malformed session id.");
+    }
+  });
 });
