@@ -774,7 +774,10 @@ mod tests {
 
         // create=true creates a 0700 directory
         private_directory(&state, true).unwrap();
-        assert_eq!(fs::symlink_metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::symlink_metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
 
         // Group/world-accessible directory is rejected
         fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
