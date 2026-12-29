@@ -1,4 +1,4 @@
-import { canPushSnapshot, parseRequestUrl } from "./http";
+import { canPushSnapshot, parseRequestUrl, readJsonBody } from "./http";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -692,19 +692,15 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
 
         let payload: Record<string, unknown>;
         try {
-          const parsed = (await req.json()) as unknown;
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            return jsonResponse(400, { error: "Expected JSON object." });
-          }
-          payload = parsed as Record<string, unknown>;
-        } catch {
-          return jsonResponse(400, { error: "Invalid JSON body." });
+          payload = await readJsonBody(req, 128 * 1024);
+        } catch (err) {
+          return jsonResponse(400, { error: err instanceof Error ? err.message : "Invalid JSON body." });
         }
 
         if (typeof payload.revision !== "number" || !Number.isInteger(payload.revision) || payload.revision !== revision) {
           return jsonResponse(409, { error: "The view changed. Check the chat before trying again." });
         }
-        if (typeof payload.text !== "string" || payload.text.includes("\0")) {
+        if (typeof payload.text !== "string" || payload.text.includes("\0") || !payload.text.isWellFormed()) {
           return jsonResponse(400, { error: "Invalid message text." });
         }
         const clean = sanitizeMirrorText(payload.text);

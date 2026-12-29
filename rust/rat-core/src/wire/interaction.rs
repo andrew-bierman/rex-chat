@@ -669,4 +669,33 @@ mod tests {
         assert!(turn.reply.starts_with("prefix\n\n[Additional answer text"));
         assert!(!turn.reply.contains("suffix"));
     }
+
+    #[test]
+    fn snapshot_and_controls_reject_unknown_turns_and_cursors() {
+        let interaction = Interaction::default();
+        assert!(interaction.snapshot(None, 0).is_ok());
+        assert_eq!(interaction.snapshot(None, 1), Err("Unknown live turn"));
+        assert_eq!(
+            interaction.snapshot(Some("missing"), 0),
+            Err("Unknown live turn")
+        );
+        assert_eq!(
+            interaction.select("missing", 1, "ok"),
+            Err("No matching active turn")
+        );
+        assert_eq!(interaction.stop("missing"), Err("No matching active turn"));
+
+        let mut turn = Turn::new("t1".into(), "session".into());
+        turn.message("hi".into(), "assistant");
+        interaction.0.lock().unwrap().turn = Some(turn);
+        assert_eq!(
+            interaction.snapshot(Some("other"), 0),
+            Err("Unknown live turn")
+        );
+        assert_eq!(interaction.snapshot(None, 1), Err("Unknown live turn"));
+        assert_eq!(
+            interaction.snapshot(Some("t1"), 99),
+            Err("Cursor beyond the live turn")
+        );
+    }
 }

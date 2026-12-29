@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildAugmentedPath } from "./cli";
-import { canPushSnapshot, parseRequestUrl } from "./http";
+import { canPushSnapshot, parseRequestUrl, readJsonBody } from "./http";
 import { expandHome } from "./attachments";
 import { OwnerClient, RICH_REQUEST_LIMIT } from "./owner";
 import { DEMO_PRESETS, DemoSessionController, createDemoSessions } from "./demo-session";
@@ -93,25 +93,6 @@ function jsonResponse(
       ...extraHeaders,
     }),
   });
-}
-
-async function readJsonBody(req: Request, maxBytes: number): Promise<Record<string, unknown>> {
-  const contentLength = req.headers.get("content-length");
-  if (contentLength !== null) {
-    const parsedLen = Number(contentLength);
-    if (!Number.isFinite(parsedLen) || parsedLen < 0 || parsedLen > maxBytes) {
-      throw new Error("Request body exceeds size limit.");
-    }
-  }
-  const buf = await req.arrayBuffer();
-  if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
-    throw new Error("Invalid request body size.");
-  }
-  const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Expected JSON object.");
-  }
-  return parsed as Record<string, unknown>;
 }
 
 /** How long one unresponsive owner may hold up a session list. */
@@ -547,12 +528,23 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
   function serveHostEvents(req: Request): Response {
     let closed = false;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+    let listener: ((event: HostSseEvent) => void) | null = null;
     const encoder = new TextEncoder();
     const streamToken = currentToken();
 
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (keepaliveTimer) clearInterval(keepaliveTimer);
+      if (listener) {
+        hostSseListeners.delete(listener);
+        listener = null;
+      }
+    };
+
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
-        const listener = (event: HostSseEvent) => {
+        listener = (event: HostSseEvent) => {
           if (closed) return;
           try {
             controller.enqueue(
@@ -561,13 +553,6 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
           } catch {
             cleanup();
           }
-        };
-
-        const cleanup = () => {
-          if (closed) return;
-          closed = true;
-          if (keepaliveTimer) clearInterval(keepaliveTimer);
-          hostSseListeners.delete(listener);
         };
 
         hostSseListeners.add(listener);
@@ -591,8 +576,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         }, keepaliveMs);
       },
       cancel() {
-        closed = true;
-        if (keepaliveTimer) clearInterval(keepaliveTimer);
+        cleanup();
       },
     });
 

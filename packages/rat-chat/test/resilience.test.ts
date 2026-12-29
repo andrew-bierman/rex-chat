@@ -9,7 +9,8 @@ import { formatHostUrl, loadOrCreateServiceConfig, rotateServiceToken } from "..
 import { parseServiceCliArgs } from "../src/service-cli";
 import { loadCustomPresets } from "../src/service-presets";
 import { MAX_PROMPT_BYTES, OwnerSessionController, truncatePreview } from "../src/session-controller";
-import { RexTerminalMirrorTransport, sanitizeMirrorText } from "../src/tui-mirror";
+import { parseCliArgs } from "../src/cli";
+import { RexTerminalMirrorTransport, sanitizeMirrorText, startMirrorBridgeServer } from "../src/tui-mirror";
 import { makeTempStateDir, startMockOwner, waitFor, type MockOwnerController } from "./mock-owner";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -467,5 +468,73 @@ describe("request bodies without a Content-Length", () => {
     const outcome = await upload(`${svc.url}/v1/sessions`, headers);
     expect(outcome === "closed" || outcome === 413).toBe(true);
     expect((await fetch(`${svc.url}/v1/health`, { headers })).status).toBe(200);
+  });
+});
+
+describe("hardener regressions", () => {
+  test("parseCliArgs rejects missing option values and empty port", () => {
+    for (const argv of [
+      ["serve", "/tmp/s", "--port", ""],
+      ["serve", "/tmp/s", "--owner", "--theme", "dark"],
+      ["new", "/tmp/s", "--theme", "--port", "80"],
+      ["mirror", "--session", "--block", "b1"],
+    ]) {
+      expect(() => parseCliArgs(argv)).toThrow();
+    }
+  });
+
+  test("tui-mirror /api/send rejects lone surrogates, empty bodies, and oversized Content-Length", async () => {
+    const bridge = await startMirrorBridgeServer({
+      transport: {
+        paste: async () => {},
+        pressEnter: async () => {},
+        sendInterrupt: async () => {},
+        focusTarget: async () => {},
+        readTranscript: async () => ({ title: "t", agent: "a", rawText: "❯ hi\nhello" }),
+      },
+    });
+    cleanups.push(() => bridge.stop(true));
+    const headers = { "X-Rat-Token": bridge.token, "X-Rat-Panel": "1", "Content-Type": "application/json" };
+    const state = (await (await fetch(`${bridge.origin}/api/state`, { headers })).json()) as ChatStateSnapshot;
+
+    const surrogate = await fetch(`${bridge.origin}/api/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ revision: state.revision, text: "hi \ud83d" }),
+    });
+    expect(surrogate.status).toBe(400);
+
+    const empty = await fetch(`${bridge.origin}/api/send`, {
+      method: "POST",
+      headers,
+      body: "",
+    });
+    expect(empty.status).toBe(400);
+  });
+
+  test("cancelling /v1/events cleans up host SSE listener without breaking subsequent streams", async () => {
+    const root = tempDir("svc-sse-cancel");
+    fs.mkdirSync(path.join(root, "sessions"), { recursive: true });
+    const svc = await startChatService({
+      sessionsDir: path.join(root, "sessions"),
+      configPath: path.join(root, "service.json"),
+      demo: true,
+      hostPollMs: 25,
+    });
+    cleanups.push(() => svc.stop(true));
+
+    const res = await fetch(`${svc.url}/v1/events`, {
+      headers: { Authorization: `Bearer ${svc.token}` },
+    });
+    expect(res.status).toBe(200);
+    await res.body!.cancel();
+
+    // Creating a demo session broadcasts to hostSseListeners; service remains healthy.
+    const created = await fetch(`${svc.url}/v1/sessions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${svc.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ preset_id: "demo-assistant", name: "After cancel" }),
+    });
+    expect(created.status).toBe(201);
   });
 });

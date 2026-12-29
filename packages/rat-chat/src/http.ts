@@ -19,3 +19,22 @@ export function parseRequestUrl(req: Request): URL | null {
 export function canPushSnapshot(controller: ReadableStreamDefaultController<Uint8Array>): boolean {
   return controller.desiredSize === null || controller.desiredSize > 0;
 }
+
+export async function readJsonBody(req: Request, maxBytes: number): Promise<Record<string, unknown>> {
+  const contentLength = req.headers.get("content-length");
+  if (contentLength !== null) {
+    const parsedLen = Number(contentLength);
+    if (!Number.isFinite(parsedLen) || parsedLen < 0 || parsedLen > maxBytes) {
+      throw new Error("Request body exceeds size limit.");
+    }
+  }
+  const buf = await req.arrayBuffer();
+  if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
+    throw new Error("Invalid request body size.");
+  }
+  const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Expected JSON object.");
+  }
+  return parsed as Record<string, unknown>;
+}
