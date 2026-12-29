@@ -552,7 +552,7 @@ describe("DemoSessionController listeners, dispose & host events", () => {
     expect(updates.every((e) => e.session.id === "demo-test")).toBe(true);
   });
 
-  test("does not emit host events when nothing observable changed", async () => {
+  test("emits one session_updated per summary change across a plain turn", async () => {
     const events: HostSseEvent[] = [];
     const ctrl = makeController({ onHostEvent: (event) => events.push(event) });
     let notifications = 0;
@@ -562,16 +562,15 @@ describe("DemoSessionController listeners, dispose & host events", () => {
 
     await ctrl.send({ text: "same", revision: 0 });
     await waitFor(() => ctrl.snapshot().submission === "complete");
-    const afterFirst = events.length;
 
-    // A second identical turn re-enters identical summary states, but each still differs from its predecessor.
-    await ctrl.send({ text: "same", revision: ctrl.snapshot().revision });
-    await waitFor(() => ctrl.snapshot().history.length === 2);
-
-    expect(notifications).toBe(6);
-    expect(events.length).toBeLessThanOrEqual(notifications);
-    expect(events.length).toBeGreaterThan(afterFirst);
-    expect(events.every((e) => e.type === "session_updated")).toBe(true);
+    expect(notifications).toBe(3);
+    expect(events.map((e) => [e.type, e.session.status])).toEqual([
+      ["session_updated", "Streaming…"],
+      ["session_updated", "Streaming…"],
+      ["session_updated", "Turn complete"],
+    ]);
+    // The two "Streaming…" events differ by the preview of the reply received so far.
+    expect(events[1]!.session.preview).not.toBe(events[0]!.session.preview);
   });
 });
 
