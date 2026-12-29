@@ -211,14 +211,14 @@ describe("isBridgeApiAuthorized", () => {
   });
 
   test("returns 401 for a missing or wrong token", () => {
-    const missing = { ok: false, status: 401, error: "Missing or invalid X-Rat-Token." };
+    const missing = { ok: false, status: 401, error: "Missing or invalid X-Rat-Token." } as const;
     expect(authCheck({ "x-rat-panel": "1" }, false)).toEqual(missing);
     expect(authCheck({ "x-rat-token": `${TOKEN}x`, "x-rat-panel": "1" }, false)).toEqual(missing);
     expect(authCheck({ "x-rat-token": "", "x-rat-panel": "1" }, false)).toEqual(missing);
   });
 
   test("returns 403 when the token is valid but X-Rat-Panel is missing or not '1'", () => {
-    const forbidden = { ok: false, status: 403, error: "Missing X-Rat-Panel header." };
+    const forbidden = { ok: false, status: 403, error: "Missing X-Rat-Panel header." } as const;
     expect(authCheck({ "x-rat-token": TOKEN }, false)).toEqual(forbidden);
     expect(authCheck({ "x-rat-token": TOKEN, "x-rat-panel": "true" }, false)).toEqual(forbidden);
     expect(authCheck({ cookie: `rat_panel=${TOKEN}` }, false)).toEqual(forbidden);
@@ -288,7 +288,12 @@ describe("serveBridgeAsset", () => {
   });
 
   test("requires a valid token for the index page", async () => {
-    for (const init of [{}, { headers: { "x-rat-token": "wrong" } }, { headers: { cookie: "rat_panel=wrong" } }]) {
+    const cases: RequestInit[] = [
+      {},
+      { headers: { "x-rat-token": "wrong" } },
+      { headers: { cookie: "rat_panel=wrong" } },
+    ];
+    for (const init of cases) {
       const res = serve("/", init);
       expect(res.status).toBe(401);
       expect(await res.text()).toBe("Unauthorized");
