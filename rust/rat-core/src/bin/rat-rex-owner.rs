@@ -5,7 +5,7 @@ use std::{
     env,
     error::Error,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
     net::Shutdown,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
@@ -172,13 +172,13 @@ struct Owner {
     interaction: Interaction,
 }
 
-fn replay_page(
-    all_turns: &[Arc<Turn>],
+fn replay_page_json(
+    turns: &[Arc<Turn>],
+    total_remaining: usize,
     cursor: usize,
     rich: bool,
     limit: Option<usize>,
-) -> Result<Value> {
-    let turns = all_turns.get(cursor..).ok_or("Cursor beyond the journal")?;
+) -> Result<Vec<u8>> {
     let limit = if rich {
         limit.unwrap_or(1).clamp(1, 32)
     } else {
@@ -189,28 +189,67 @@ fn replay_page(
     } else {
         PLAIN_REPLAY_PAGE_BYTES
     };
-    let mut entries = Vec::new();
-    let mut bytes = 0;
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(br#"{"result":{"cursor":0,"turns":["#);
+    // Placeholder cursor overwritten below? Even simpler: write turns into a
+    // buffer or format prefix after collecting! Let's write turns into `turns_buf`
+    // or write prefix after? Writing into `turns_buf` is 1 memcpy or we can
+    // write `{"result":{"turns":[` first and `"cursor":...` at the end!
+    // JSON object key order doesn't matter for serde_json/JS consumers.
+    out.clear();
+    out.extend_from_slice(br#"{"result":{"turns":["#);
+
+    let mut entry_buf = Vec::with_capacity(4096);
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+
     for turn in turns.iter().take(limit) {
-        let mut entry = json!({"prompt":turn.prompt, "reply":turn.reply});
+        entry_buf.clear();
+        entry_buf.extend_from_slice(br#"{"prompt":"#);
+        serde_json::to_writer(&mut entry_buf, &turn.prompt)?;
+        entry_buf.extend_from_slice(br#","reply":"#);
+        serde_json::to_writer(&mut entry_buf, &turn.reply)?;
         if rich {
             if let Some(content) = &turn.rich {
-                entry["content"] = serde_json::from_str(content)?;
+                serde_json::from_str::<serde::de::IgnoredAny>(content)?;
+                entry_buf.extend_from_slice(br#","content":"#);
+                entry_buf.extend_from_slice(content.as_bytes());
             }
         }
-        bytes += entry.to_string().len() + 1;
-        if bytes > page_bytes && !entries.is_empty() {
+        entry_buf.push(b'}');
+
+        bytes += entry_buf.len() + 1;
+        if bytes > page_bytes && count > 0 {
             break;
         }
-        entries.push(entry);
+        if count > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&entry_buf);
+        count += 1;
     }
-    let next_cursor = cursor + entries.len();
-    let more = entries.len() < turns.len();
-    let mut result = json!({"cursor":next_cursor, "turns":entries});
+
+    let next_cursor = cursor + count;
+    let more = count < total_remaining;
+    write!(out, r#"],"cursor":{next_cursor}"#)?;
     if rich || more {
-        result["more"] = json!(more);
+        write!(out, r#","more":{more}"#)?;
     }
-    Ok(result)
+    out.extend_from_slice(b"}}");
+    Ok(out)
+}
+
+#[cfg(test)]
+fn replay_page(
+    all_turns: &[Arc<Turn>],
+    cursor: usize,
+    rich: bool,
+    limit: Option<usize>,
+) -> Result<Value> {
+    let turns = all_turns.get(cursor..).ok_or("Cursor beyond the journal")?;
+    let raw = replay_page_json(turns, turns.len(), cursor, rich, limit)?;
+    let mut envelope: Value = serde_json::from_slice(&raw)?;
+    Ok(envelope["result"].take())
 }
 
 impl Owner {
@@ -225,6 +264,22 @@ impl Owner {
         );
     }
 
+    fn handle_replay(&self, cursor: usize, rich: bool, limit: Option<usize>) -> Result<Vec<u8>> {
+        self.settle_history();
+        let (turns, total_remaining) = {
+            let history = self.history.lock().unwrap();
+            let remaining = history.get(cursor..).ok_or("Cursor beyond the journal")?;
+            let total_remaining = remaining.len();
+            let take = if rich {
+                limit.unwrap_or(1).clamp(1, 32).min(total_remaining)
+            } else {
+                total_remaining
+            };
+            (remaining[..take].to_vec(), total_remaining)
+        };
+        replay_page_json(&turns, total_remaining, cursor, rich, limit)
+    }
+
     fn handle(&self, request: Request) -> Result<Value> {
         match request {
             Request::Discover => Ok(self.discovery.clone()),
@@ -233,10 +288,9 @@ impl Owner {
                 rich,
                 limit,
             } => {
-                self.settle_history();
-                // Clones pointers, not turns, so a slow reader blocks nobody.
-                let turns = self.history.lock().unwrap().clone();
-                replay_page(&turns, cursor, rich, limit)
+                let raw = self.handle_replay(cursor, rich, limit)?;
+                let mut envelope: Value = serde_json::from_slice(&raw)?;
+                Ok(envelope["result"].take())
             }
             Request::Submit { text, attachments } => {
                 let _submission = self
@@ -446,12 +500,32 @@ impl Drop for ClientPermit {
 
 fn respond(mut stream: UnixStream, owner: &Owner) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let result = read_request(&mut stream).and_then(|request| owner.handle(request));
-    let reply = match result {
-        Ok(result) => json!({"result": result}),
-        Err(error) => json!({"error": error.to_string()}),
-    };
-    serde_json::to_writer(&stream, &reply)?;
+    let request_res = read_request(&mut stream);
+    let mut writer = BufWriter::with_capacity(64 * 1024, &stream);
+    match request_res {
+        Ok(Request::Replay {
+            cursor,
+            rich,
+            limit,
+        }) => match owner.handle_replay(cursor, rich, limit) {
+            Ok(raw_reply) => writer.write_all(&raw_reply)?,
+            Err(error) => {
+                serde_json::to_writer(&mut writer, &json!({"error": error.to_string()}))?
+            }
+        },
+        Ok(request) => {
+            let reply = match owner.handle(request) {
+                Ok(result) => json!({"result": result}),
+                Err(error) => json!({"error": error.to_string()}),
+            };
+            serde_json::to_writer(&mut writer, &reply)?;
+        }
+        Err(error) => {
+            serde_json::to_writer(&mut writer, &json!({"error": error.to_string()}))?;
+        }
+    }
+    writer.flush()?;
+    drop(writer);
     linger(&mut stream);
     Ok(())
 }
@@ -481,7 +555,7 @@ fn linger(stream: &mut UnixStream) {
 
 fn read_request(stream: &mut UnixStream) -> Result<Request> {
     let deadline = Instant::now() + REQUEST_DEADLINE;
-    let mut request = Vec::new();
+    let mut request = Vec::with_capacity(4096);
     let mut buffer = [0; 4096];
     loop {
         let time_left = deadline
@@ -602,7 +676,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         "request" => {
-            let mut request = Vec::new();
+            let mut request = Vec::with_capacity(4096);
             io::stdin()
                 .take(MAX_REQUEST as u64 + 1)
                 .read_to_end(&mut request)?;
@@ -756,6 +830,14 @@ mod tests {
         assert_eq!(paged["cursor"], 1);
         assert_eq!(paged["turns"].as_array().unwrap().len(), 1);
         assert_eq!(paged["more"], true);
+
+        let corrupt_rich = vec![Arc::new(Turn {
+            prompt: "p".into(),
+            reply: "r".into(),
+            rich: Some("{not-json".into()),
+        })];
+        assert!(replay_page(&corrupt_rich, 0, true, None).is_err());
+        assert!(replay_page(&corrupt_rich, 0, false, None).is_ok());
     }
 
     #[test]

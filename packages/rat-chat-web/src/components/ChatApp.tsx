@@ -25,11 +25,17 @@ import {
 } from "./chat-state";
 import { ChatComposer } from "./ChatComposer";
 import { ChatHeader, type ConnectionState, type ThemeMode } from "./ChatHeader";
+import { CommandPalette } from "./CommandPalette";
 import { CompletedTurnItem, extractTurnCopyText } from "./CompletedTurnItem";
 import { copyTextToClipboard } from "./CopyButton";
 import { LiveTurnView } from "./LiveTurnView";
 import { PermissionOffers } from "./PermissionOffers";
 import { ShortcutsDialog } from "./ShortcutsDialog";
+import {
+  downloadMarkdownFile,
+  formatTranscriptMarkdown,
+  sanitizeExportFilename,
+} from "./transcript-export";
 import { filterCompletedTurns } from "./transcript-search";
 import { TranscriptSearchBar } from "./TranscriptSearchBar";
 import { isEditableTarget, stepFocusedTurn } from "./turn-navigation";
@@ -161,6 +167,7 @@ export function ChatApp() {
   );
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusedTurn, setFocusedTurn] = useState<number | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -360,8 +367,20 @@ export function ChatApp() {
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
+        setPaletteOpen(false);
         setSearchOpen(true);
         requestAnimationFrame(() => searchInputRef.current?.focus());
+        return;
+      }
+
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        event.key.toLowerCase() === "p"
+      ) {
+        event.preventDefault();
+        setShortcutsOpen(false);
+        setPaletteOpen((prev) => !prev);
         return;
       }
 
@@ -451,6 +470,43 @@ export function ChatApp() {
     setFocusedTurn(null);
   }, []);
 
+  const handleExportMarkdown = useCallback(() => {
+    const turns = completedRef.current;
+    if (turns.length === 0) return;
+    const md = formatTranscriptMarkdown(turns, {
+      session: stateRef.current?.session,
+    });
+    downloadMarkdownFile(
+      sanitizeExportFilename(stateRef.current?.session),
+      md,
+    );
+  }, []);
+
+  const handleCopyTranscript = useCallback(() => {
+    const turns = completedRef.current;
+    if (turns.length === 0) return;
+    const md = formatTranscriptMarkdown(turns, {
+      session: stateRef.current?.session,
+    });
+    void copyTextToClipboard(md);
+  }, []);
+
+  const handleCopyLatestReply = useCallback(() => {
+    const turns = completedRef.current;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const replyText = extractTurnCopyText(turns[i], "assistant");
+      if (replyText) {
+        void copyTextToClipboard(replyText);
+        break;
+      }
+    }
+  }, []);
+
+  const handleJumpToBottom = useCallback(() => {
+    setFocusedTurn(null);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+  }, []);
+
   const emptyCopy = emptyStateCopy(state !== null, localNotice);
   const statusText = uncertain
     ? localNotice
@@ -469,11 +525,14 @@ export function ChatApp() {
         <ChatHeader
           connectionState={connectionState}
           connectionTitle={connectionTitle}
+          hasTurns={completedTurns.length > 0}
           isLive={isLive}
           isMock={client.isMock}
           mode={mode}
           onCycleTheme={cycleTheme}
+          onExportMarkdown={handleExportMarkdown}
           onFocusTerminal={() => void handleFocusTerminal()}
+          onTogglePalette={() => setPaletteOpen((prev) => !prev)}
           onToggleSearch={() => {
             setSearchOpen((prev) => {
               const next = !prev;
@@ -486,6 +545,7 @@ export function ChatApp() {
             });
           }}
           onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
+          paletteOpen={paletteOpen}
           searchOpen={searchOpen}
           session={state?.session}
           shortcutsOpen={shortcutsOpen}
@@ -588,6 +648,26 @@ export function ChatApp() {
           text={text}
           uncertain={uncertain}
           writing={writing}
+        />
+
+        <CommandPalette
+          canStop={Boolean(state?.turn?.active && !state.turn.stopping)}
+          hasTurns={completedTurns.length > 0}
+          onClose={() => setPaletteOpen(false)}
+          onCopyLatestReply={handleCopyLatestReply}
+          onCopyTranscript={handleCopyTranscript}
+          onCycleTheme={cycleTheme}
+          onExportMarkdown={handleExportMarkdown}
+          onFocusTerminal={() => void handleFocusTerminal()}
+          onJumpToBottom={handleJumpToBottom}
+          onOpenSearch={() => {
+            setSearchOpen(true);
+            requestAnimationFrame(() => searchInputRef.current?.focus());
+          }}
+          onStopTurn={handleStop}
+          onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
+          open={paletteOpen}
+          themeLabel={mode}
         />
 
         <ShortcutsDialog

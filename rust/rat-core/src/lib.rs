@@ -175,7 +175,8 @@ impl<A: Acp> Session<A> {
     pub fn reopen(path: &Path, origin: RexOrigin, mut agent: A) -> Result<Self, Failure> {
         let mut journal = OpenOptions::new().read(true).append(true).open(path)?;
         journal.try_lock().map_err(io::Error::from)?;
-        let mut bytes = Vec::new();
+        let file_len = usize::try_from(journal.metadata()?.len()).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(file_len);
         journal.read_to_end(&mut bytes)?;
         let mut fields = bytes
             .strip_suffix(&[0])
@@ -196,7 +197,8 @@ impl<A: Acp> Session<A> {
                 .ok_or(Failure::InvalidJournal)?,
         )?
         .to_owned();
-        let mut turns = Vec::new();
+        let estimated_turns = bytes.iter().filter(|&&b| b == 0).count().saturating_sub(5) / 2;
+        let mut turns = Vec::with_capacity(estimated_turns);
         while let Some(prompt) = fields.next() {
             let reply = fields.next().ok_or(Failure::UnresolvedTurn)?;
             // 0xff cannot occur in a legacy UTF-8 reply. A rich reply remains
@@ -285,7 +287,9 @@ impl<A: Acp> Session<A> {
         if let Some(value) = rich.as_mut().filter(|value| value.contains('\0')) {
             *value = value.replace('\0', "\u{fffd}");
         }
-        let mut record = reply.text.as_bytes().to_vec();
+        let record_len = reply.text.len() + rich.as_ref().map_or(0, |value| 1 + value.len()) + 1;
+        let mut record = Vec::with_capacity(record_len);
+        record.extend_from_slice(reply.text.as_bytes());
         if let Some(value) = &rich {
             record.push(0xff);
             record.extend_from_slice(value.as_bytes());

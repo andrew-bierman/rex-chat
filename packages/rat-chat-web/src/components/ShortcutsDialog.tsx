@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import { XIcon } from "lucide-react";
 
 const SHORTCUTS: Array<{ keys: string; description: string }> = [
+  { keys: "⌘⇧P / Ctrl+Shift+P", description: "Open command palette" },
   { keys: "⌘K / Ctrl+K", description: "Search & filter transcript" },
   { keys: "j / k", description: "Next / previous turn" },
   { keys: "Alt+↓ / Alt+↑", description: "Next / previous turn (anywhere)" },
