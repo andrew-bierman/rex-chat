@@ -187,4 +187,104 @@ mod tests {
         let too_long = format!("file:///{}", "a".repeat(4097));
         assert_eq!(local_path(&too_long), None);
     }
+
+    #[test]
+    fn into_block_enforces_capabilities_extensions_sizes_and_image_validation() {
+        let none = PromptCapabilities::default();
+        let all = PromptCapabilities::new().image(true).embedded_context(true);
+
+        // ResourceLink: valid txt & pdf, rejects basename mismatch, oversized, and unsupported ext.
+        let ok_link = Attachment::ResourceLink {
+            uri: "file:///workspace/notes.md".into(),
+            name: "notes.md".into(),
+            size: 42,
+        };
+        assert!(ok_link.into_block(&none).is_ok());
+
+        let bad_name = Attachment::ResourceLink {
+            uri: "file:///workspace/notes.md".into(),
+            name: "other.md".into(),
+            size: 42,
+        };
+        assert!(matches!(
+            bad_name.into_block(&none),
+            Err(Failure::InvalidAttachment(_))
+        ));
+
+        let bad_ext = Attachment::ResourceLink {
+            uri: "file:///workspace/run.exe".into(),
+            name: "run.exe".into(),
+            size: 42,
+        };
+        assert!(matches!(
+            bad_ext.into_block(&none),
+            Err(Failure::InvalidAttachment(_))
+        ));
+
+        let too_big = Attachment::ResourceLink {
+            uri: "file:///workspace/big.txt".into(),
+            name: "big.txt".into(),
+            size: 16 * 1024 * 1024 + 1,
+        };
+        assert!(matches!(
+            too_big.into_block(&none),
+            Err(Failure::InvalidAttachment(_))
+        ));
+
+        // Resource: requires embedded_context capability and rejects control chars.
+        let res_no_cap = Attachment::Resource {
+            uri: "file:///notes.txt".into(),
+            text: "hello".into(),
+        };
+        assert!(matches!(
+            res_no_cap.into_block(&none),
+            Err(Failure::InvalidAttachment(
+                "Agent does not support embedded file context"
+            ))
+        ));
+
+        let res_ctrl = Attachment::Resource {
+            uri: "file:///notes.txt".into(),
+            text: "hello\x07world".into(),
+        };
+        assert!(matches!(
+            res_ctrl.into_block(&all),
+            Err(Failure::InvalidAttachment(_))
+        ));
+
+        let res_ok = Attachment::Resource {
+            uri: "file:///notes.txt".into(),
+            text: "line1\n\tline2\r\n".into(),
+        };
+        assert!(res_ok.into_block(&all).is_ok());
+
+        // Image: requires image capability and valid PNG/JPEG payload.
+        let img_no_cap = Attachment::Image {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        };
+        assert!(matches!(
+            img_no_cap.into_block(&none),
+            Err(Failure::InvalidAttachment(
+                "Agent does not support prompt images"
+            ))
+        ));
+
+        let img_bad_png = Attachment::Image {
+            data: STANDARD.encode(b"not-a-png"),
+            mime_type: "image/png".into(),
+        };
+        assert!(matches!(
+            img_bad_png.into_block(&all),
+            Err(Failure::InvalidAttachment(_))
+        ));
+
+        // Valid 1x1 transparent PNG.
+        const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let img_ok = Attachment::Image {
+            data: PNG_1X1_B64.into(),
+            mime_type: "image/png".into(),
+        };
+        assert!(img_ok.into_block(&all).is_ok());
+    }
 }

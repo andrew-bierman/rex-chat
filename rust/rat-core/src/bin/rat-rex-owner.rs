@@ -668,4 +668,28 @@ mod tests {
         assert!(err.to_string().contains("2 MiB"));
         let _ = writer.join();
     }
+
+    #[test]
+    fn read_request_parses_all_op_variants_and_rejects_unknown_fields() {
+        for payload in [
+            br#"{"op":"replay","cursor":0,"rich":true,"limit":10}"#.as_slice(),
+            br#"{"op":"events","turn_id":"t1","cursor":2}"#.as_slice(),
+            br#"{"op":"select_permission","turn_id":"t1","permission_id":1,"option_id":"allow"}"#
+                .as_slice(),
+            br#"{"op":"stop","turn_id":"t1"}"#.as_slice(),
+            br#"{"op":"submit","text":"hi"}"#.as_slice(),
+        ] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            client.write_all(payload).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            assert!(read_request(&mut server).is_ok());
+        }
+
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client
+            .write_all(br#"{"op":"stop","turn_id":"t1","extra":true}"#)
+            .unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(read_request(&mut server).is_err());
+    }
 }
