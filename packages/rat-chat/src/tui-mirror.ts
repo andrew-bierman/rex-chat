@@ -152,6 +152,7 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
   private readonly sessionId: string;
   private readonly blockId: string;
   private readonly agent?: string;
+  private cachedRexBin: string | null = null;
 
   constructor(options: RexTerminalMirrorOptions) {
     this.sessionId = options.sessionId;
@@ -160,6 +161,7 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
   }
 
   private rexBin(): string {
+    if (this.cachedRexBin) return this.cachedRexBin;
     const home = os.homedir();
     const fallbacks =
       process.platform === "darwin"
@@ -179,7 +181,12 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
             ),
           ]
         : [];
-    return resolveBinary("rex", fallbacks);
+    const resolved = resolveBinary("rex", fallbacks);
+    // Only cache an absolute resolved path so a late-installed binary can still be found.
+    if (path.isAbsolute(resolved)) {
+      this.cachedRexBin = resolved;
+    }
+    return resolved;
   }
 
   public async paste(text: string): Promise<void> {
@@ -213,8 +220,23 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
 
   public async readTranscript(): Promise<MirrorTranscript | null> {
     const rex = this.rexBin();
-    try {
-      const captured = await runProcess(rex, [
+    const titleBody = JSON.stringify({
+      session_id: this.sessionId,
+      block_id: this.blockId,
+      flavor: "com.superlogical.terminal",
+      method: "title",
+      params: {},
+    });
+    const statusBody = JSON.stringify({
+      session_id: this.sessionId,
+      block_id: this.blockId,
+      flavor: "com.superlogical.terminal",
+      method: "program_status",
+      params: {},
+    });
+
+    const [captureRes, titleRes, statusRes] = await Promise.allSettled([
+      runProcess(rex, [
         "capture",
         "-s",
         this.sessionId,
@@ -222,39 +244,27 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
         this.blockId,
         "--trim",
         "--unwrap",
-      ]);
+      ]),
+      runProcess(
+        rex,
+        ["api", "call", "--session", this.sessionId, "block.method", "-"],
+        titleBody,
+        2000,
+      ),
+      runProcess(
+        rex,
+        ["api", "call", "--session", this.sessionId, "block.method", "-"],
+        statusBody,
+        2000,
+      ),
+    ]);
 
-      const titleBody = JSON.stringify({
-        session_id: this.sessionId,
-        block_id: this.blockId,
-        flavor: "com.superlogical.terminal",
-        method: "title",
-        params: {},
-      });
-      const statusBody = JSON.stringify({
-        session_id: this.sessionId,
-        block_id: this.blockId,
-        flavor: "com.superlogical.terminal",
-        method: "program_status",
-        params: {},
-      });
+    if (captureRes.status !== "fulfilled") {
+      return null;
+    }
+    const captured = captureRes.value;
 
-      const [titleRes, statusRes] = await Promise.allSettled([
-        runProcess(
-          rex,
-          ["api", "call", "--session", this.sessionId, "block.method", "-"],
-          titleBody,
-          2000,
-        ),
-        runProcess(
-          rex,
-          ["api", "call", "--session", this.sessionId, "block.method", "-"],
-          statusBody,
-          2000,
-        ),
-      ]);
-
-      let title = this.agent ? `${this.agent} · ${this.blockId}` : this.blockId;
+    let title = this.agent ? `${this.agent} · ${this.blockId}` : this.blockId;
       if (titleRes.status === "fulfilled") {
         try {
           const parsedTitle = JSON.parse(titleRes.value) as { title?: unknown };
@@ -282,15 +292,12 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
         }
       }
 
-      return {
-        title,
-        agent: this.agent ?? "tui",
-        rawText: captured,
-        busy,
-      };
-    } catch {
-      return null;
-    }
+    return {
+      title,
+      agent: this.agent ?? "tui",
+      rawText: captured,
+      busy,
+    };
   }
 }
 

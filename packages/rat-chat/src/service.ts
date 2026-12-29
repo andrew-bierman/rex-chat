@@ -98,6 +98,25 @@ interface SessionMeta {
   preview?: string;
 }
 
+async function mapWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.min(limit, items.length);
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        await worker(items[index]!);
+      }
+    }),
+  );
+}
+
 function readSessionMeta(stateDir: string): SessionMeta {
   const metaPath = path.join(stateDir, "meta.json");
   if (!fs.existsSync(metaPath)) return {};
@@ -181,6 +200,25 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
   // miss the controller map, each build a controller for the same session, and
   // the second overwrites the first while clients are still bound to it.
   let refreshInFlight: Promise<SessionSummary[]> | null = null;
+  const metaCache = new Map<string, { mtimeMs: number; size: number; meta: SessionMeta }>();
+
+  function readSessionMetaCached(id: string, stateDir: string): SessionMeta {
+    const metaPath = path.join(stateDir, "meta.json");
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(metaPath);
+    } catch {
+      metaCache.delete(id);
+      return {};
+    }
+    const cached = metaCache.get(id);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.meta;
+    }
+    const meta = readSessionMeta(stateDir);
+    metaCache.set(id, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
+    return meta;
+  }
 
   function refreshSessions(): Promise<SessionSummary[]> {
     if (!refreshInFlight) {
@@ -192,7 +230,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
   }
 
   function offlineSummary(id: string, stateDir: string): SessionSummary {
-    const meta = readSessionMeta(stateDir);
+    const meta = readSessionMetaCached(id, stateDir);
     let mtimeIso = new Date().toISOString();
     try {
       mtimeIso = fs.statSync(stateDir).mtime.toISOString();
@@ -251,7 +289,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       }
       return;
     }
-    const meta = readSessionMeta(stateDir);
+    const meta = readSessionMetaCached(id, stateDir);
     const ctrl = new OwnerSessionController({
       id,
       name: meta.name ?? id,
@@ -279,13 +317,16 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         for (const id of inactiveSummaries.keys()) {
           if (!present.has(id)) inactiveSummaries.delete(id);
         }
+        for (const id of metaCache.keys()) {
+          if (!present.has(id)) metaCache.delete(id);
+        }
         for (const [id, ctrl] of controllers) {
           if (!present.has(id)) {
             controllers.delete(id);
             ctrl.dispose();
           }
         }
-        await Promise.all(ids.map((id) => scanSession(id)));
+        await mapWithConcurrency(ids, 8, (id) => scanSession(id));
       }
     }
 
