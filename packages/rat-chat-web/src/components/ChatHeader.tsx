@@ -2,6 +2,8 @@ import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  ChevronsDownUpIcon,
+  ChevronsUpDownIcon,
   CommandIcon,
   DownloadIcon,
   KeyboardIcon,
@@ -28,9 +30,11 @@ export interface ChatHeaderProps {
   paletteOpen: boolean;
   shortcutsOpen: boolean;
   hasTurns: boolean;
+  toolsExpanded: boolean;
   mode: ThemeMode;
   onToggleSearch: () => void;
   onTogglePalette: () => void;
+  onToggleToolsExpanded: () => void;
   onExportMarkdown: () => void;
   onToggleShortcuts: () => void;
   onFocusTerminal: () => void;
@@ -50,9 +54,11 @@ export function ChatHeader({
   paletteOpen,
   shortcutsOpen,
   hasTurns,
+  toolsExpanded,
   mode,
   onToggleSearch,
   onTogglePalette,
+  onToggleToolsExpanded,
   onExportMarkdown,
   onToggleShortcuts,
   onFocusTerminal,
@@ -132,6 +138,22 @@ export function ChatHeader({
           variant={paletteOpen ? "secondary" : "ghost"}
         >
           <CommandIcon className="size-3.5" />
+        </Button>
+        <Button
+          aria-label={toolsExpanded ? "Collapse all tool & diff blocks (e)" : "Expand all tool & diff blocks (e)"}
+          className="hidden sm:inline-flex size-7 rounded-md"
+          disabled={!hasTurns}
+          onClick={onToggleToolsExpanded}
+          size="icon"
+          title={toolsExpanded ? "Collapse all tool & diff blocks (e)" : "Expand all tool & diff blocks (e)"}
+          type="button"
+          variant="ghost"
+        >
+          {toolsExpanded ? (
+            <ChevronsDownUpIcon className="size-3.5" />
+          ) : (
+            <ChevronsUpDownIcon className="size-3.5" />
+          )}
         </Button>
         <Button
           aria-label="Export transcript as Markdown"

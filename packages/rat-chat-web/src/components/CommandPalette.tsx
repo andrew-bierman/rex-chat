@@ -1,6 +1,8 @@
 import { Command } from "cmdk";
 import {
   ArrowDownToLineIcon,
+  ChevronsDownUpIcon,
+  ChevronsUpDownIcon,
   ClipboardCopyIcon,
   DownloadIcon,
   KeyboardIcon,
@@ -8,6 +10,7 @@ import {
   SquareIcon,
   SunMoonIcon,
   TerminalIcon,
+  WrenchIcon,
 } from "lucide-react";
 import { useEffect } from "react";
 
@@ -16,8 +19,11 @@ export interface CommandPaletteProps {
   onClose: () => void;
   canStop: boolean;
   hasTurns: boolean;
+  toolsExpanded: boolean;
   themeLabel: string;
   onOpenSearch: () => void;
+  onToggleToolsExpanded: () => void;
+  onNextToolTurn: () => void;
   onExportMarkdown: () => void;
   onCopyTranscript: () => void;
   onCopyLatestReply: () => void;
@@ -33,8 +39,11 @@ export function CommandPalette({
   onClose,
   canStop,
   hasTurns,
+  toolsExpanded,
   themeLabel,
   onOpenSearch,
+  onToggleToolsExpanded,
+  onNextToolTurn,
   onExportMarkdown,
   onCopyTranscript,
   onCopyLatestReply,
@@ -102,6 +111,28 @@ export function CommandPalette({
               />
               {hasTurns && (
                 <>
+                  <PaletteItem
+                    icon={
+                      toolsExpanded ? (
+                        <ChevronsDownUpIcon className="size-3.5" />
+                      ) : (
+                        <ChevronsUpDownIcon className="size-3.5" />
+                      )
+                    }
+                    label={
+                      toolsExpanded
+                        ? "Collapse all tool & diff blocks"
+                        : "Expand all tool & diff blocks"
+                    }
+                    onSelect={() => run(onToggleToolsExpanded)}
+                    shortcut="e"
+                  />
+                  <PaletteItem
+                    icon={<WrenchIcon className="size-3.5" />}
+                    label="Jump to next turn with tools or diffs"
+                    onSelect={() => run(onNextToolTurn)}
+                    shortcut="t"
+                  />
                   <PaletteItem
                     icon={<DownloadIcon className="size-3.5" />}
                     label="Export transcript as Markdown (.md)"
