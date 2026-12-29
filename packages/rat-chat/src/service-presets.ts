@@ -75,18 +75,27 @@ export function loadCustomPresets(customFile: string): PresetConfig[] {
     throw new Error(`Presets file ${resolved} must contain a JSON array.`);
   }
   const presets: PresetConfig[] = [];
+  const seenIds = new Set<string>();
   for (const item of parsed) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error(`Invalid preset entry in ${resolved}.`);
     }
     const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !rec.id) {
+    if (typeof rec.id !== "string" || !rec.id.trim() || rec.id.includes("\0")) {
       throw new Error(`Preset missing string "id" in ${resolved}.`);
     }
-    if (typeof rec.label !== "string" || !rec.label) {
+    if (seenIds.has(rec.id)) {
+      throw new Error(`Duplicate preset id "${rec.id}" in ${resolved}.`);
+    }
+    seenIds.add(rec.id);
+    if (typeof rec.label !== "string" || !rec.label.trim() || rec.label.includes("\0")) {
       throw new Error(`Preset "${rec.id}" missing string "label" in ${resolved}.`);
     }
-    if (!Array.isArray(rec.command) || rec.command.length === 0 || !rec.command.every((c) => typeof c === "string" && c.length > 0)) {
+    if (
+      !Array.isArray(rec.command) ||
+      rec.command.length === 0 ||
+      !rec.command.every((c) => typeof c === "string" && c.length > 0 && !c.includes("\0"))
+    ) {
       throw new Error(`Preset "${rec.id}" must have a non-empty string[] "command" in ${resolved}.`);
     }
     const [bin, ...args] = rec.command as string[];
@@ -98,6 +107,9 @@ export function loadCustomPresets(customFile: string): PresetConfig[] {
       command: [findHostBinary(bin) ?? bin, ...args],
     };
     if (typeof rec.default_cwd === "string" && rec.default_cwd.length > 0) {
+      if (rec.default_cwd.includes("\0")) {
+        throw new Error(`Preset "${rec.id}" has invalid "default_cwd" in ${resolved}.`);
+      }
       preset.default_cwd = expandHome(rec.default_cwd);
     }
     presets.push(preset);

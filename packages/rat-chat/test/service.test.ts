@@ -138,6 +138,13 @@ describe("rat-service auth & CLI", () => {
       publicUrl: undefined,
       demo: true,
     });
+    expect(() => parseServiceCliArgs(["start", "--port", "1e2"])).toThrow(/Invalid port/);
+    expect(() => parseServiceCliArgs(["start", "--port", "0x10"])).toThrow(/Invalid port/);
+    expect(() => parseServiceCliArgs(["start", "--port", "65536"])).toThrow(/Invalid port/);
+    expect(() => parseServiceCliArgs(["start", "--port", ""])).toThrow(/--port requires/);
+    expect(() => parseServiceCliArgs(["start", "--host", "   "])).toThrow(/--host requires/);
+    expect(() => parseServiceCliArgs(["token", "--url", "ftp://bad"])).toThrow(/http\(s\) URL/);
+    expect(() => parseServiceCliArgs(["bogus"])).toThrow(/Unknown command/);
   });
 });
 
