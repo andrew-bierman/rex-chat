@@ -13,7 +13,12 @@ import {
   WrapTextIcon,
   WrenchIcon,
 } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import {
+  isPaletteTypingKey,
+  paletteLayout,
+  readPaletteMedia,
+} from "./command-palette-layout";
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -58,6 +63,22 @@ export function CommandPalette({
   onToggleShortcuts,
   onStopTurn,
 }: CommandPaletteProps) {
+  const commandRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // `open` is a dependency so the media queries are read again on every open.
+  const { autoFocusInput, sheet, showShortcutHints } = useMemo(
+    () => paletteLayout(readPaletteMedia()),
+    [open],
+  );
+
+  // Without input autofocus, focus the list itself: arrow keys still work and
+  // no on-screen keyboard appears.
+  useEffect(() => {
+    if (open && !autoFocusInput) {
+      commandRef.current?.focus({ preventScroll: true });
+    }
+  }, [open, autoFocusInput]);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -78,28 +99,58 @@ export function CommandPalette({
     action();
   };
 
+  const hint = (keys: string) => (showShortcutHints ? keys : undefined);
+
   return (
     <div
       aria-label="Command palette"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-background/60 p-4 pt-[14vh] backdrop-blur-sm"
+      className={`fixed inset-0 z-50 flex justify-center bg-background/60 backdrop-blur-sm ${
+        sheet ? "items-end" : "items-start p-4 pt-[14vh]"
+      }`}
       onClick={onClose}
       role="dialog"
     >
       <div
-        className="rat-glass-surface w-full max-w-md overflow-hidden rounded-xl border shadow-2xl"
+        className={`rat-glass-surface w-full overflow-hidden border shadow-2xl ${
+          sheet
+            ? "rounded-t-xl border-x-0 border-b-0 pb-[env(safe-area-inset-bottom)]"
+            : "max-w-md rounded-xl"
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
-        <Command label="Rex Chat Commands">
+        <Command
+          className="outline-none"
+          label="Rex Chat Commands"
+          onKeyDown={(event) => {
+            if (
+              event.target !== inputRef.current &&
+              isPaletteTypingKey(event)
+            ) {
+              // Keep the character out of the single-key transcript shortcuts.
+              event.stopPropagation();
+              inputRef.current?.focus();
+            }
+          }}
+          ref={commandRef}
+        >
           <div className="flex items-center border-b border-border/70 px-3">
             <SearchIcon className="mr-2 size-3.5 shrink-0 text-muted-foreground" />
             <Command.Input
-              autoFocus
-              className="h-10 w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+              autoFocus={autoFocusInput}
+              className={`w-full bg-transparent outline-none placeholder:text-muted-foreground ${
+                // iOS zooms the page when a focused input is smaller than 16px.
+                sheet ? "h-12 text-base" : "h-10 text-sm"
+              }`}
               placeholder="Type a command…"
+              ref={inputRef}
             />
           </div>
-          <Command.List className="max-h-72 overflow-y-auto p-1.5 text-xs">
+          <Command.List
+            className={`overflow-y-auto p-1.5 text-xs ${
+              sheet ? "max-h-[60dvh] overscroll-contain" : "max-h-72"
+            }`}
+          >
             <Command.Empty className="py-6 text-center text-muted-foreground">
               No matching commands.
             </Command.Empty>
@@ -112,7 +163,8 @@ export function CommandPalette({
                 icon={<SearchIcon className="size-3.5" />}
                 label="Search & filter transcript"
                 onSelect={() => run(onOpenSearch)}
-                shortcut="⌘K"
+                shortcut={hint("⌘K")}
+                touch={sheet}
               />
               {hasTurns && (
                 <>
@@ -130,29 +182,34 @@ export function CommandPalette({
                         : "Expand all tool & diff blocks"
                     }
                     onSelect={() => run(onToggleToolsExpanded)}
-                    shortcut="e"
+                    shortcut={hint("e")}
+                    touch={sheet}
                   />
                   <PaletteItem
                     icon={<WrenchIcon className="size-3.5" />}
                     label="Jump to next turn with tools or diffs"
                     onSelect={() => run(onNextToolTurn)}
-                    shortcut="t"
+                    shortcut={hint("t")}
+                    touch={sheet}
                   />
                   <PaletteItem
                     icon={<DownloadIcon className="size-3.5" />}
                     label="Export transcript as Markdown (.md)"
                     onSelect={() => run(onExportMarkdown)}
+                    touch={sheet}
                   />
                   <PaletteItem
                     icon={<ClipboardCopyIcon className="size-3.5" />}
                     label="Copy full transcript as Markdown"
                     onSelect={() => run(onCopyTranscript)}
+                    touch={sheet}
                   />
                   <PaletteItem
                     icon={<ClipboardCopyIcon className="size-3.5" />}
                     label="Copy latest assistant reply"
                     onSelect={() => run(onCopyLatestReply)}
-                    shortcut="⌘⇧C"
+                    shortcut={hint("⌘⇧C")}
+                    touch={sheet}
                   />
                 </>
               )}
@@ -160,7 +217,8 @@ export function CommandPalette({
                 icon={<ArrowDownToLineIcon className="size-3.5" />}
                 label="Jump to bottom"
                 onSelect={() => run(onJumpToBottom)}
-                shortcut="End"
+                shortcut={hint("End")}
+                touch={sheet}
               />
             </Command.Group>
 
@@ -173,7 +231,8 @@ export function CommandPalette({
                   icon={<SquareIcon className="size-3.5 text-destructive" />}
                   label="Stop active turn"
                   onSelect={() => run(onStopTurn)}
-                  shortcut="Esc"
+                  shortcut={hint("Esc")}
+                  touch={sheet}
                 />
               )}
               <PaletteItem
@@ -184,23 +243,27 @@ export function CommandPalette({
                     : "Enable code block word wrap"
                 }
                 onSelect={() => run(onToggleCodeWordWrap)}
-                shortcut="w"
+                shortcut={hint("w")}
+                touch={sheet}
               />
               <PaletteItem
                 icon={<TerminalIcon className="size-3.5" />}
                 label="Focus original terminal"
                 onSelect={() => run(onFocusTerminal)}
+                touch={sheet}
               />
               <PaletteItem
                 icon={<SunMoonIcon className="size-3.5" />}
                 label={`Cycle theme (${themeLabel})`}
                 onSelect={() => run(onCycleTheme)}
+                touch={sheet}
               />
               <PaletteItem
                 icon={<KeyboardIcon className="size-3.5" />}
                 label="Show keyboard shortcuts"
                 onSelect={() => run(onToggleShortcuts)}
-                shortcut="?"
+                shortcut={hint("?")}
+                touch={sheet}
               />
             </Command.Group>
           </Command.List>
@@ -214,16 +277,20 @@ function PaletteItem({
   icon,
   label,
   shortcut,
+  touch,
   onSelect,
 }: {
   icon: React.ReactNode;
   label: string;
   shortcut?: string;
+  touch: boolean;
   onSelect: () => void;
 }) {
   return (
     <Command.Item
-      className="flex cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-xs text-foreground aria-selected:bg-accent aria-selected:text-accent-foreground"
+      className={`flex cursor-pointer items-center justify-between rounded-md px-2.5 text-foreground aria-selected:bg-accent aria-selected:text-accent-foreground ${
+        touch ? "min-h-11 py-2.5 text-sm" : "py-2 text-xs"
+      }`}
       onSelect={onSelect}
     >
       <span className="flex items-center gap-2">
