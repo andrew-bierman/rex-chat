@@ -624,4 +624,42 @@ describe("rat-service failure handling", () => {
       expect(((await res.json()) as { error: string }).error).toBe("Malformed session id.");
     }
   });
+
+  test("rejects NUL bytes in session name and cwd on POST /v1/sessions", async () => {
+    const root = makeTempStateDir("svc-nul");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const svc = await liveService(root);
+    cleanups.push(() => svc.stop(true));
+
+    const headers = {
+      Authorization: `Bearer ${svc.token}`,
+      "Content-Type": "application/json",
+    };
+
+    const badName = await fetch(`${svc.url}/v1/sessions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ preset_id: "mock-acp", name: "bad\0name" }),
+    });
+    expect(badName.status).toBe(400);
+    expect(((await badName.json()) as { error: string }).error).toContain("NUL bytes");
+
+    const badCwd = await fetch(`${svc.url}/v1/sessions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ preset_id: "mock-acp", cwd: "/tmp/bad\0dir" }),
+    });
+    expect(badCwd.status).toBe(400);
+    expect(((await badCwd.json()) as { error: string }).error).toContain("NUL bytes");
+  });
+
+  test("parseServiceCliArgs rejects invalid ports, non-http URLs, and missing option values", () => {
+    expect(() => parseServiceCliArgs(["start", "--port", "65536"])).toThrow("Invalid port: 65536");
+    expect(() => parseServiceCliArgs(["start", "--port", "-1"])).toThrow("Invalid port: -1");
+    expect(() => parseServiceCliArgs(["start", "--public-url", "ftp://example.com"])).toThrow(
+      "must be an http(s) URL",
+    );
+    expect(() => parseServiceCliArgs(["start", "--config", "--demo"])).toThrow("--config requires a file path.");
+    expect(() => parseServiceCliArgs(["unknown"])).toThrow('Unknown command "unknown"');
+  });
 });
