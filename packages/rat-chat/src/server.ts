@@ -12,7 +12,7 @@ import {
   serveBridgeAsset,
 } from "./http";
 import { OwnerClient, RICH_REQUEST_LIMIT, type DiscoverResult, type ReplayTurn, type TurnSnapshot } from "./owner";
-import { OwnerSessionController, stateSignature } from "./session-controller";
+import { createChatStateDeltaFormatter, OwnerSessionController, stateSignature } from "./session-controller";
 
 export interface OfferItem {
   turn_id: string;
@@ -155,6 +155,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           getSignature: stateSignature,
           getPollMs: (snap) => (snap.turn?.active || snap.pending !== null ? activePollMs : idlePollMs),
           subscribe: (fn) => controller.subscribe(fn),
+          createDeltaPayload: createChatStateDeltaFormatter,
         });
       }
 

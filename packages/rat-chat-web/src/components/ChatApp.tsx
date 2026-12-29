@@ -48,6 +48,8 @@ import {
   mergeChatState,
 } from "./chat-state";
 import { ChatComposer } from "./ChatComposer";
+import { CompletedTurnItem, extractTurnCopyText } from "./CompletedTurnItem";
+import { copyTextToClipboard } from "./CopyButton";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { PermissionOffers } from "./PermissionOffers";
 import { RichBlockView, ToolContentDiff } from "./RichBlockView";
@@ -215,22 +217,6 @@ export function ChatApp() {
     };
   }, [client, applyIncomingState]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setSearchOpen(true);
-        requestAnimationFrame(() => searchInputRef.current?.focus());
-      } else if (event.key === "Escape" && searchOpen) {
-        event.preventDefault();
-        setSearchOpen(false);
-        setSearchQuery("");
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [searchOpen]);
-
   const runMutation = useCallback(
     async (
       action: (current: ChatState) => Promise<ChatState>,
@@ -316,6 +302,46 @@ export function ChatApp() {
       );
     }
   }, [client]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+      } else if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        event.key.toLowerCase() === "c"
+      ) {
+        const turns = completedRef.current;
+        for (let i = turns.length - 1; i >= 0; i -= 1) {
+          const replyText = extractTurnCopyText(turns[i], "assistant");
+          if (replyText) {
+            event.preventDefault();
+            void copyTextToClipboard(replyText);
+            break;
+          }
+        }
+      } else if (event.key === "Escape") {
+        if (searchOpen) {
+          event.preventDefault();
+          setSearchOpen(false);
+          setSearchQuery("");
+        } else if (
+          stateRef.current?.turn?.active &&
+          !stateRef.current.turn.stopping &&
+          !writing &&
+          !uncertainRef.current
+        ) {
+          event.preventDefault();
+          handleStop();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [searchOpen, writing, handleStop]);
 
   const liveTurn = useMemo(
     () => (state?.turn?.active ? extractLiveTurnView(state.turn) : null),
@@ -497,40 +523,7 @@ export function ChatApp() {
               )}
 
             {visibleTurns.map(({ turn, index: idx }) => (
-              <div className="flex flex-col gap-3 sm:gap-4" key={`turn-${idx}`}>
-                {(turn.prompt || (turn.content?.prompt?.length ?? 0) > 0) && (
-                  <Message from="user">
-                    <MessageContent className="rat-glass-surface rounded-[10px] px-2.5 py-2 sm:px-3.5 sm:py-2.5 break-words [overflow-wrap:anywhere]">
-                      {turn.prompt && (
-                        <p className="whitespace-pre-wrap text-sm">{turn.prompt}</p>
-                      )}
-                      {turn.content?.prompt?.map((entry, entryIdx) => (
-                        <RichBlockView
-                          entry={{ source: "user", content: entry.content, tool_content: entry.tool_content, notice: entry.notice }}
-                          key={`p-${idx}-${entryIdx}`}
-                        />
-                      ))}
-                    </MessageContent>
-                  </Message>
-                )}
-
-                {(turn.reply || (turn.content?.reply?.length ?? 0) > 0) && (
-                  <Message from="assistant">
-                    <MessageContent className="w-full min-w-0 space-y-2.5 break-words [overflow-wrap:anywhere]">
-                      {turn.content?.reply?.length ? (
-                        turn.content.reply.map((entry, entryIdx) => (
-                          <RichBlockView
-                            entry={entry}
-                            key={`r-${idx}-${entryIdx}`}
-                          />
-                        ))
-                      ) : (
-                        <MarkdownMessage text={turn.reply} />
-                      )}
-                    </MessageContent>
-                  </Message>
-                )}
-              </div>
+              <CompletedTurnItem index={idx} key={`turn-${idx}`} turn={turn} />
             ))}
 
             {state?.pending !== null && state?.pending !== undefined && (

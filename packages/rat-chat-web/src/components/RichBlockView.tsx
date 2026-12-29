@@ -13,6 +13,7 @@ import {
 } from "@/components/ai-elements/tool";
 import { CheckIcon, CopyIcon, FileCode2Icon, Link2Icon } from "lucide-react";
 import { useState } from "react";
+import { CopyButton } from "./CopyButton";
 import { MarkdownMessage } from "./MarkdownMessage";
 
 function CopyableUriPill({ label, uri }: { label?: string; uri?: string }) {
@@ -101,9 +102,16 @@ export function RichBlockView({
     }
     if (entry.source === "tool") {
       return (
-        <pre className="rat-glass-surface overflow-x-auto rounded-md p-3 font-mono text-xs text-foreground">
-          {block.text}
-        </pre>
+        <div className="rat-glass-surface group/pre relative rounded-md">
+          <CopyButton
+            className="absolute right-1.5 top-1.5 opacity-0 group-hover/pre:opacity-100 focus-visible:opacity-100 transition-opacity"
+            label="Copy tool output"
+            text={block.text}
+          />
+          <pre className="overflow-x-auto p-3 pr-9 font-mono text-xs text-foreground">
+            {block.text}
+          </pre>
+        </div>
       );
     }
     return <MarkdownMessage text={block.text} />;
@@ -142,9 +150,12 @@ export function RichBlockView({
     const text = typeof resource.text === "string" ? resource.text : undefined;
     return (
       <div className="rat-glass-surface rounded-lg p-2.5 space-y-2">
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <FileCode2Icon className="size-3.5 shrink-0" />
-          <span className="font-mono truncate">{uri || "Embedded file"}</span>
+        <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <FileCode2Icon className="size-3.5 shrink-0" />
+            <span className="font-mono truncate">{uri || "Embedded file"}</span>
+          </div>
+          {text !== undefined && <CopyButton label="Copy file content" text={text} />}
         </div>
         {text !== undefined && (
           <pre className="max-h-56 overflow-auto rounded bg-muted/60 p-2 font-mono text-xs text-foreground">

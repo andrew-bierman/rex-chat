@@ -187,6 +187,8 @@ export interface BridgeSseOptions<T> {
   getSignature: (snap: T) => string;
   getPollMs: (snap: T) => number;
   subscribe: (fn: () => void) => () => void;
+  /** Optional per-connection delta formatter for SSE frames. */
+  createDeltaPayload?: () => (snap: T) => unknown;
 }
 
 export function createBridgeSseResponse<T>(req: Request, options: BridgeSseOptions<T>): Response {
@@ -225,6 +227,7 @@ export function createBridgeSseResponse<T>(req: Request, options: BridgeSseOptio
   const stream = new ReadableStream<Uint8Array>({
     start(streamController) {
       let lastSig = "";
+      const formatPayload = options.createDeltaPayload ? options.createDeltaPayload() : (s: T) => s;
 
       const pushSnapshot = () => {
         if (closed || !canPushSnapshot(streamController)) return;
@@ -232,7 +235,7 @@ export function createBridgeSseResponse<T>(req: Request, options: BridgeSseOptio
         const sig = options.getSignature(snap);
         if (sig !== lastSig) {
           lastSig = sig;
-          streamController.enqueue(encoder.encode(`data: ${JSON.stringify(snap)}\n\n`));
+          streamController.enqueue(encoder.encode(`data: ${JSON.stringify(formatPayload(snap))}\n\n`));
         }
       };
 
