@@ -4,6 +4,7 @@ import type { ChatStateSnapshot } from "../src/server";
 import {
   parseTerminalCaptureToHistory,
   MIRROR_UNAVAILABLE_STATUS,
+  RexTerminalMirrorTransport,
   sanitizeMirrorText,
   startMirrorBridgeServer,
   stripAnsi,
@@ -425,5 +426,158 @@ describe("Live TUI Mirror (tui-mirror)", () => {
     expect(done.pending).toBeNull();
     expect(done.turn).toBeNull();
     expect(done.submission).toBe("complete");
+  });
+
+  test("parseTerminalCaptureToHistory preserves code fences, Markdown blockquotes, boxed prompts, and strips TUI chrome", () => {
+    // 1. Prompt-like lines inside fenced code blocks and Markdown blockquotes in strong-prompt transcripts stay in the reply
+    const richCapture = [
+      "❯ Show me a shell snippet and a quote",
+      "Here is a blockquote:",
+      "> Never use /tmp for scratch data.",
+      "> Use ~/.cache instead.",
+      "",
+      "```sh",
+      "❯ echo 'inside code fence'",
+      "> redirected_file.txt",
+      "User: not a prompt",
+      "```",
+      "Done!",
+      "────────────────────────────",
+      "❯ ",
+      "? for shortcuts",
+    ].join("\n");
+
+    const parsedRich = parseTerminalCaptureToHistory(richCapture);
+    expect(parsedRich.trailingUserPrompt).toBeNull();
+    expect(parsedRich.history).toEqual([
+      {
+        prompt: "Show me a shell snippet and a quote",
+        reply: [
+          "Here is a blockquote:",
+          "> Never use /tmp for scratch data.",
+          "> Use ~/.cache instead.",
+          "",
+          "```sh",
+          "❯ echo 'inside code fence'",
+          "> redirected_file.txt",
+          "User: not a prompt",
+          "```",
+          "Done!",
+        ].join("\n"),
+      },
+    ]);
+
+    // 2. Boxed multi-line TUI prompts + live spinner/composer footer detect trailingUserPrompt cleanly
+    const boxedCapture = [
+      "╭────────────────────────────────────╮",
+      "│ > Refactor rat_pane.lua into       │",
+      "│   focused submodules               │",
+      "╰────────────────────────────────────╯",
+      "Refactored into paths, agents, discovery, and placement.",
+      "╭────────────────────────────────────╮",
+      "│ > Run the full Lua test suite      │",
+      "╰────────────────────────────────────╯",
+      "⠋ Thinking… (esc to interrupt)",
+      "╭────────────────────────────────────╮",
+      "│ >                                  │",
+      "╰────────────────────────────────────╯",
+      "shift+tab to cycle modes",
+    ].join("\n");
+
+    const parsedBoxed = parseTerminalCaptureToHistory(boxedCapture);
+    expect(parsedBoxed.history).toEqual([
+      {
+        prompt: "Refactor rat_pane.lua into\nfocused submodules",
+        reply: "Refactored into paths, agents, discovery, and placement.",
+      },
+    ]);
+    expect(parsedBoxed.trailingUserPrompt).toBe("Run the full Lua test suite");
+
+    // 3. Bare `>` transcripts without strong markers still parse `> ` turns outside code fences
+    const bareGtCapture = [
+      "> First bare prompt",
+      "Reply with code:",
+      "~~~",
+      "> inside tilde fence",
+      "~~~",
+      "> Second bare prompt",
+    ].join("\n");
+    const parsedBare = parseTerminalCaptureToHistory(bareGtCapture);
+    expect(parsedBare.history).toEqual([
+      {
+        prompt: "First bare prompt",
+        reply: "Reply with code:\n~~~\n> inside tilde fence\n~~~",
+      },
+    ]);
+    expect(parsedBare.trailingUserPrompt).toBe("Second bare prompt");
+  });
+
+  test("parseCliArgs parses --server/-S and RexTerminalMirrorTransport forwards -S and caches pane title", async () => {
+    const parsedLong = parseCliArgs([
+      "mirror",
+      "--session",
+      "sess:remote",
+      "--block",
+      "block:9",
+      "--server",
+      "macmini-andrew",
+    ]);
+    expect(parsedLong.rexServer).toBe("macmini-andrew");
+
+    const parsedShort = parseCliArgs([
+      "mirror",
+      "--session",
+      "sess:remote",
+      "--block",
+      "block:9",
+      "-S",
+      "hetzner-dev",
+    ]);
+    expect(parsedShort.rexServer).toBe("hetzner-dev");
+
+    const invocations: Array<{ args: string[]; stdinData?: string }> = [];
+    let titleCalls = 0;
+    const transport = new RexTerminalMirrorTransport({
+      sessionId: "sess:remote",
+      blockId: "block:9",
+      server: "hetzner-dev",
+      agent: "agy",
+      titleTtlMs: 60_000,
+      exec: async (_bin, args, stdinData) => {
+        invocations.push({ args, stdinData });
+        if (args.includes("capture")) {
+          return "❯ Remote hello\nRemote world\n";
+        }
+        if (stdinData?.includes('"method":"title"')) {
+          titleCalls += 1;
+          return JSON.stringify({ title: "Remote AGY Tab" });
+        }
+        if (stdinData?.includes('"method":"program_status"')) {
+          return JSON.stringify({ statuses: [{ status: "streaming" }] });
+        }
+        return "{}";
+      },
+    });
+
+    const first = await transport.readTranscript();
+    expect(first).toEqual({
+      title: "Remote AGY Tab",
+      agent: "agy",
+      rawText: "❯ Remote hello\nRemote world\n",
+      busy: true,
+    });
+    expect(titleCalls).toBe(1);
+    expect(invocations.every((c) => c.args[0] === "-S" && c.args[1] === "hetzner-dev")).toBe(true);
+
+    // Second rapid poll reuses cached title without spawning a title RPC subprocess
+    const second = await transport.readTranscript();
+    expect(second?.title).toBe("Remote AGY Tab");
+    expect(titleCalls).toBe(1);
+
+    await transport.paste("ping");
+    await transport.pressEnter();
+    await transport.sendInterrupt();
+    await transport.focusTarget();
+    expect(invocations.every((c) => c.args[0] === "-S" && c.args[1] === "hetzner-dev")).toBe(true);
   });
 });

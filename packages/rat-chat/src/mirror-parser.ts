@@ -19,7 +19,87 @@ export function stripAnsi(text: string): string {
     .replace(/\x1b(?:[ -/]*[0-~]|$)/g, ""); // charset, 2-byte, and lone ESC
 }
 
-const PROMPT_LINE_RE = /^(?:❯|›|>|You:|User:)\s+(.+)$/;
+// Strong unambiguous user prompt prefixes used across agy, claude, codex, opencode, pi, copilot.
+const STRONG_PROMPT_RE = /^\s*(?:❯|›|You:|User:|Human:)\s+(.+)$/;
+// Bare ASCII `>` prompt (used by some simple TUI harnesses, but also Markdown blockquotes).
+const BARE_GT_PROMPT_RE = /^>\s+(.+)$/;
+// Boxed TUI prompt line (e.g. `│ > Fix the bug │`, `┃ ❯ Explain this ┃`).
+const BOXED_PROMPT_RE = /^\s*[│┃]\s*(?:❯|›|>|You:|User:|Human:)\s+(.+?)\s*(?:[│┃]\s*)?$/;
+// Continuation line inside a boxed TUI prompt (`│   wrapped text │`).
+const BOXED_CONTINUATION_RE = /^\s*[│┃]\s{2,}(.+?)\s*(?:[│┃]\s*)?$/;
+// Markdown code fence opener/closer (``` or ~~~).
+const CODE_FENCE_RE = /^\s*(`{3,}|~{3,})/;
+
+// Decorative TUI composer box borders & horizontal rules.
+const BOX_BORDER_LINE_RE = /^\s*(?:[╭┌├╰└][─━═┬┴┼─]{3,}[╮┐┤╯┘]?|[─━═]{8,})\s*$/;
+// Empty composer cursor line at the bottom of TUI panes (`❯`, `›`, `>`, `│ > │`, `│   │`).
+const EMPTY_COMPOSER_LINE_RE = /^\s*(?:[❯›>]\s*|[│┃]\s*(?:[❯›>]\s*)?[│┃]?)\s*$/;
+// Trailing TUI status/shortcut footer hints & live thinking spinners.
+const TRAILING_CHROME_LINE_RE =
+  /^\s*(?:\?\s+for\s+shortcuts\b.*|(?:shift\+tab|alt\+\w+|ctrl\+\w+)\s+to\s+\w+.*|esc\s+to\s+(?:interrupt|cancel|stop)\b.*|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✻✽✶✳✢]\s+.*(?:\b(?:thinking|working|pondering|generating|running)\b|…|\.\.\.|esc\s+to\s+interrupt).*)$/i;
+
+function isTrailingComposerNoise(line: string): boolean {
+  const trimmed = line.trimEnd();
+  if (trimmed === "") return true;
+  return (
+    BOX_BORDER_LINE_RE.test(trimmed) ||
+    EMPTY_COMPOSER_LINE_RE.test(trimmed) ||
+    TRAILING_CHROME_LINE_RE.test(trimmed)
+  );
+}
+
+function stripTrailingNoiseLines(lines: string[]): string[] {
+  let end = lines.length;
+  while (end > 0 && isTrailingComposerNoise(lines[end - 1]!)) {
+    end -= 1;
+  }
+  return end === lines.length ? lines : lines.slice(0, end);
+}
+
+interface FenceTracker {
+  markerChar: string | null;
+  markerLen: number;
+}
+
+function updateFence(tracker: FenceTracker, line: string): boolean {
+  const match = CODE_FENCE_RE.exec(line);
+  if (!match) return tracker.markerChar !== null;
+  const fence = match[1]!;
+  const ch = fence[0]!;
+  if (tracker.markerChar === null) {
+    tracker.markerChar = ch;
+    tracker.markerLen = fence.length;
+    return true;
+  }
+  if (tracker.markerChar === ch && fence.length >= tracker.markerLen && /^\s*[`~]+\s*$/.test(line)) {
+    tracker.markerChar = null;
+    tracker.markerLen = 0;
+    return true; // closing fence line is still part of the code block
+  }
+  return true;
+}
+
+function matchPromptLine(
+  trimmedEnd: string,
+  allowBareGt: boolean,
+): { text: string; boxed: boolean } | null {
+  const boxed = BOXED_PROMPT_RE.exec(trimmedEnd);
+  if (boxed) {
+    const text = boxed[1]!.trim();
+    if (text !== "") return { text, boxed: true };
+  }
+  const strong = STRONG_PROMPT_RE.exec(trimmedEnd);
+  if (strong) {
+    return { text: strong[1]!.trim(), boxed: false };
+  }
+  if (allowBareGt) {
+    const bare = BARE_GT_PROMPT_RE.exec(trimmedEnd);
+    if (bare) {
+      return { text: bare[1]!.trim(), boxed: false };
+    }
+  }
+  return null;
+}
 
 export function parseTerminalCaptureToHistory(rawText: string): {
   history: ReplayTurn[];
@@ -32,41 +112,102 @@ export function parseTerminalCaptureToHistory(rawText: string): {
     return { history: [], trailingUserPrompt: null };
   }
 
-  const lines = cleaned.split("\n");
-  const hasPromptMarker = lines.some((line) => PROMPT_LINE_RE.test(line.trimEnd()));
-  if (!hasPromptMarker) {
+  const rawLines = cleaned.split("\n");
+
+  // Pass 1: Determine outside fenced code blocks whether strong/boxed prompt
+  // markers exist, or if bare `> ` is the capture's prompt convention.
+  let hasStrongOrBoxedPrompt = false;
+  let hasBareGtPrompt = false;
+  const pass1Fence: FenceTracker = { markerChar: null, markerLen: 0 };
+  for (const line of rawLines) {
+    if (updateFence(pass1Fence, line)) continue;
+    const t = line.trimEnd();
+    if (BOXED_PROMPT_RE.test(t) || STRONG_PROMPT_RE.test(t)) {
+      hasStrongOrBoxedPrompt = true;
+      break;
+    }
+    if (BARE_GT_PROMPT_RE.test(t)) {
+      hasBareGtPrompt = true;
+    }
+  }
+
+  if (!hasStrongOrBoxedPrompt && !hasBareGtPrompt) {
     return {
       history: [{ prompt: "(terminal)", reply: cleaned }],
       trailingUserPrompt: null,
     };
   }
 
+  // When a transcript uses strong/boxed markers (`❯`, `›`, `You:`, `User:`, `Human:`,
+  // or `│ > ... │`), bare `> ...` lines inside replies are Markdown blockquotes.
+  const allowBareGt = !hasStrongOrBoxedPrompt;
+  const lines = stripTrailingNoiseLines(rawLines);
+
   const history: ReplayTurn[] = [];
   let currentPrompt: string | null = null;
+  let inBoxedPrompt = false;
   let replyLines: string[] = [];
+  const fence: FenceTracker = { markerChar: null, markerLen: 0 };
 
   const flushTurn = () => {
     if (currentPrompt !== null) {
+      const cleanedReply = stripTrailingNoiseLines(replyLines).join("\n").trim();
       history.push({
         prompt: currentPrompt,
-        reply: replyLines.join("\n").trim(),
+        reply: cleanedReply,
       });
       currentPrompt = null;
+      inBoxedPrompt = false;
       replyLines = [];
     }
   };
 
   for (const line of lines) {
-    const match = PROMPT_LINE_RE.exec(line.trimEnd());
-    if (match) {
-      flushTurn();
-      currentPrompt = match[1].trim();
-    } else if (currentPrompt !== null) {
+    const trimmedEnd = line.trimEnd();
+    const insideFence = updateFence(fence, line);
+
+    if (!insideFence) {
+      if (inBoxedPrompt) {
+        if (BOX_BORDER_LINE_RE.test(trimmedEnd)) {
+          inBoxedPrompt = false;
+          continue;
+        }
+        const cont = BOXED_CONTINUATION_RE.exec(trimmedEnd);
+        if (cont && currentPrompt !== null && !matchPromptLine(trimmedEnd, allowBareGt)) {
+          const extra = cont[1]!.trim();
+          if (extra !== "") {
+            currentPrompt = `${currentPrompt}\n${extra}`;
+          }
+          continue;
+        }
+        inBoxedPrompt = false;
+      }
+
+      const promptMatch = matchPromptLine(trimmedEnd, allowBareGt);
+      if (promptMatch) {
+        // Drop a box top border immediately preceding a boxed user prompt.
+        if (
+          promptMatch.boxed &&
+          replyLines.length > 0 &&
+          BOX_BORDER_LINE_RE.test(replyLines[replyLines.length - 1]!.trimEnd())
+        ) {
+          replyLines.pop();
+        }
+        flushTurn();
+        currentPrompt = promptMatch.text;
+        inBoxedPrompt = promptMatch.boxed;
+        continue;
+      }
+    }
+
+    if (currentPrompt !== null) {
+      // Strip leading assistant bullet prefix (`✦ ` in Gemini CLI / `● ` in Claude Code) only?
+      // Preserving reply lines verbatim keeps Markdown lists/formatting intact.
       replyLines.push(line);
     }
   }
 
-  const trailingReply = replyLines.join("\n").trim();
+  const trailingReply = stripTrailingNoiseLines(replyLines).join("\n").trim();
   if (currentPrompt !== null && trailingReply === "") {
     return { history, trailingUserPrompt: currentPrompt };
   }
