@@ -221,6 +221,137 @@ fn attach_restores_exact_session_id_and_writes_journal() {
 }
 
 #[test]
+fn failed_create_or_attach_cleans_up_uncommitted_journal() {
+    let fixture = Fixture::new("cleanup");
+    let path = fixture.journal();
+
+    let deny = Fake {
+        deny_resume: true,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        Session::attach(&path, origin(), deny, ID.into()),
+        Err(Failure::ResumeUnavailable)
+    ));
+    assert!(
+        !path.exists(),
+        "failed attach must not leave a 0-byte journal"
+    );
+
+    struct FailCreate;
+    impl Acp for FailCreate {
+        fn new_session(&mut self) -> Result<String, Failure> {
+            Err(Failure::AgentFailed)
+        }
+        fn restore_exact(&mut self, _: &str) -> Result<(), Failure> {
+            Ok(())
+        }
+        fn prompt(&mut self, _: &str, _: &str) -> Result<PromptReply, Failure> {
+            unreachable!()
+        }
+    }
+    assert!(matches!(
+        Session::create(&path, origin(), FailCreate),
+        Err(Failure::AgentFailed)
+    ));
+    assert!(
+        !path.exists(),
+        "failed create must not leave a 0-byte journal"
+    );
+
+    let ok_session = Session::create(&path, origin(), Fake::default()).unwrap();
+    assert_eq!(ok_session.binding(), (&origin(), ID));
+}
+
+#[test]
+fn attach_and_submit_validate_fields_and_cancelled_turn_is_recoverable() {
+    let fixture = Fixture::new("validation");
+    let path = fixture.journal();
+
+    assert!(matches!(
+        Session::attach(&path, origin(), Fake::default(), "".into()),
+        Err(Failure::InvalidField)
+    ));
+    assert!(matches!(
+        Session::attach(&path, origin(), Fake::default(), "bad\0id".into()),
+        Err(Failure::InvalidField)
+    ));
+    let mut bad_origin = origin();
+    bad_origin.pane = "bad\0pane".into();
+    assert!(matches!(
+        Session::attach(&path, bad_origin, Fake::default(), ID.into()),
+        Err(Failure::InvalidField)
+    ));
+
+    let mut session = Session::create(&path, origin(), Fake::default()).unwrap();
+    assert!(matches!(
+        session.submit("has\0nul"),
+        Err(Failure::InvalidField)
+    ));
+    assert!(session.replay(0).unwrap().is_empty());
+
+    let cancelled = session.submit_with("stop me", |_, _| {
+        Ok((
+            PromptReply {
+                text: "partial".into(),
+                cancelled: true,
+            },
+            None,
+        ))
+    });
+    assert!(matches!(cancelled, Err(Failure::Cancelled)));
+    assert_eq!(session.replay(0).unwrap().len(), 1);
+    assert_eq!(session.replay(0).unwrap()[0].reply, "partial");
+
+    // A cancelled turn is resolved, so subsequent prompts succeed.
+    session.submit("after cancel").unwrap();
+    assert_eq!(session.replay(0).unwrap().len(), 2);
+    assert!(session.replay(3).is_none());
+}
+
+#[test]
+fn reopen_rejects_corrupted_journals() {
+    let fixture = Fixture::new("corrupt");
+    let path = fixture.journal();
+
+    fs::write(&path, b"").unwrap();
+    assert!(matches!(
+        Session::reopen(&path, origin(), Fake::default()),
+        Err(Failure::InvalidJournal)
+    ));
+
+    fs::write(
+        &path,
+        b"rat-proof-1\0rex-host\0rex-session\0rex-agent-pane\0acp-id",
+    )
+    .unwrap();
+    assert!(matches!(
+        Session::reopen(&path, origin(), Fake::default()),
+        Err(Failure::InvalidJournal)
+    ));
+
+    fs::write(
+        &path,
+        b"wrong-format\0rex-host\0rex-session\0rex-agent-pane\0acp-id\0",
+    )
+    .unwrap();
+    assert!(matches!(
+        Session::reopen(&path, origin(), Fake::default()),
+        Err(Failure::InvalidJournal)
+    ));
+
+    fs::write(
+        &path,
+        b"rat-proof-1\0rex-host\0rex-session\0rex-agent-pane\0\xff\0",
+    )
+    .unwrap();
+    assert!(matches!(
+        Session::reopen(&path, origin(), Fake::default()),
+        Err(Failure::InvalidJournal)
+    ));
+}
+
+#[test]
 fn nul_in_agent_reply_is_replaced_instead_of_wedging_the_session() {
     let fixture = Fixture::new("nul-reply");
     let path = fixture.journal();
