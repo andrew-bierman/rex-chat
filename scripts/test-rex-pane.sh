@@ -660,6 +660,8 @@ LUA
 echo "PASS: cross-session pane discovery and mirror session targeting"
 
 # 8. Test callable-table rex.exec, window_id resolution, and compact/iOS full-screen bounds
+mkdir -p "$scratch/xdg_data/rat-chat/sessions/saved_sess" "$scratch/xdg_data/rat-chat/sessions/empty_stale_dir" "$scratch/path_bin/agy"
+: > "$scratch/xdg_data/rat-chat/sessions/saved_sess/journal"
 env -i \
   HOME="$scratch/chat_home" \
   XDG_DATA_HOME="$scratch/xdg_data" \
@@ -682,7 +684,7 @@ rex = {
   exec = setmetatable({}, {
     __call = function(_, argv)
       if argv[1] == "ls" then
-        return { stdout = "saved_sess\n", status = 0 }, nil
+        return { stdout = "saved_sess\nempty_stale_dir\n", status = 0 }, nil
       end
       if argv[1] == "ps" then
         return { stdout = "  100 1 login\n  200 100 agy\n", status = 0 }, nil
@@ -727,13 +729,17 @@ rat_pane({})
 
 actions.rex_chat.run({ session_id = "sess-1", block_id = "block:agy-login" }, { pick = true })
 assert(#pick_requests == 1, "expected picker request")
-local found_saved, found_agy = false, false
+local found_saved, found_empty_stale, found_agy, found_new_agy = false, false, false, false
 for _, item in ipairs(pick_requests[1].items) do
   if item.id:match("saved_sess$") then found_saved = true end
+  if item.id:match("empty_stale_dir$") then found_empty_stale = true end
   if item.id == "pane:sess-1:block:agy-login" then found_agy = true end
+  if item.id == "new:agy" then found_new_agy = true end
 end
 assert(found_saved, "expected discover_sessions to work when rex.exec is a callable table")
+assert(not found_empty_stale, "expected discover_sessions to skip directories without sock or journal")
 assert(found_agy, "expected snapshot_process_table to work when rex.exec is a callable table")
+assert(found_new_agy, "expected find_binary to skip directory path_bin/agy and fall back to mise shim")
 
 local layer_call = calls[#calls]
 assert(layer_call.method == "session.new_layer", "expected session.new_layer")

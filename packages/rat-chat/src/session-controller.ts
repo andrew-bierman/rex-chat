@@ -211,6 +211,10 @@ export class OwnerSessionController implements SessionController {
     return this.activeFlag;
   }
 
+  public get rexLocation(): DiscoverResult["rex"] {
+    return this.discovery.rex;
+  }
+
   private touch(): void {
     this.lastActivityAt = new Date().toISOString();
   }
@@ -377,11 +381,15 @@ export class OwnerSessionController implements SessionController {
     return this.syncInFlight;
   }
 
-  public async send(payload: Record<string, unknown>): Promise<SessionActionResult> {
-    if (
-      payload.revision !== undefined &&
-      (typeof payload.revision !== "number" || !Number.isInteger(payload.revision) || payload.revision !== this.revision)
-    ) {
+  public async send(
+    payload: Record<string, unknown>,
+    options: { requireRevision?: boolean } = {},
+  ): Promise<SessionActionResult> {
+    const revisionInvalid =
+      typeof payload.revision !== "number" ||
+      !Number.isInteger(payload.revision) ||
+      payload.revision !== this.revision;
+    if ((options.requireRevision || payload.revision !== undefined) && revisionInvalid) {
       return { status: 409, body: { error: "The view changed. Check the chat before trying again." } };
     }
 

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildAugmentedPath } from "./cli";
-import { canPushSnapshot, parseRequestUrl, readJsonBody } from "./http";
+import { canPushSnapshot, jsonResponse, parseRequestUrl, readJsonBody, securityHeaders } from "./http";
 import { expandHome } from "./attachments";
 import { OwnerClient, RICH_REQUEST_LIMIT } from "./owner";
 import { DEMO_PRESETS, DemoSessionController, createDemoSessions } from "./demo-session";
@@ -69,30 +69,6 @@ export interface ChatService {
 function defaultSessionsDir(): string {
   const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
   return path.join(dataHome, "rat-chat", "sessions");
-}
-
-function securityHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  return {
-    "Cache-Control": "no-store",
-    "Referrer-Policy": "no-referrer",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    ...extra,
-  };
-}
-
-function jsonResponse(
-  status: number,
-  body: unknown,
-  extraHeaders: Record<string, string> = {},
-): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: securityHeaders({
-      "Content-Type": "application/json; charset=utf-8",
-      ...extraHeaders,
-    }),
-  });
 }
 
 /** How long one unresponsive owner may hold up a session list. */
