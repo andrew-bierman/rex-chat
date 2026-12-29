@@ -39,6 +39,7 @@ export interface ChatHeaderProps {
   onToggleShortcuts: () => void;
   onFocusTerminal: () => void;
   onCycleTheme: () => void;
+  onJumpToUnread?: () => void;
 }
 
 export function ChatHeader({
@@ -63,6 +64,7 @@ export function ChatHeader({
   onToggleShortcuts,
   onFocusTerminal,
   onCycleTheme,
+  onJumpToUnread,
 }: ChatHeaderProps) {
   return (
     <header className="rat-glass-surface sticky top-0 z-20 flex h-11 shrink-0 items-center justify-between border-x-0 border-t-0 px-2.5 sm:px-3.5">
@@ -96,12 +98,15 @@ export function ChatHeader({
           </Badge>
         )}
         {unreadCount > 0 && (
-          <Badge
-            className="rounded-full px-1.5 py-0 text-[10px] font-medium bg-primary text-primary-foreground"
-            title={`${unreadCount} unread update${unreadCount === 1 ? "" : "s"} below`}
+          <button
+            aria-label={`Jump to ${unreadCount} unread update${unreadCount === 1 ? "" : "s"}`}
+            className="inline-flex items-center rounded-full bg-primary px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground transition-opacity hover:opacity-90 cursor-pointer"
+            onClick={onJumpToUnread}
+            title={`Jump to ${unreadCount} unread update${unreadCount === 1 ? "" : "s"}`}
+            type="button"
           >
             {unreadCount} new
-          </Badge>
+          </button>
         )}
       </div>
 

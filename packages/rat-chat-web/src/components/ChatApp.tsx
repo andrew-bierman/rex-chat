@@ -13,8 +13,9 @@ import {
 } from "@/components/ai-elements/conversation";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { MessageSquareIcon, SearchIcon } from "lucide-react";
+import { HistoryIcon, MessageSquareIcon, SearchIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
@@ -30,6 +31,17 @@ import { CompletedTurnItem, extractTurnCopyText } from "./CompletedTurnItem";
 import { copyTextToClipboard } from "./CopyButton";
 import { LiveTurnView } from "./LiveTurnView";
 import { PermissionOffers } from "./PermissionOffers";
+import {
+  createPromptHistory,
+  loadStoredPromptHistory,
+  mergePromptEntries,
+  promptHistoryStorageKey,
+  recordPromptEntry,
+  resetPromptCursor,
+  saveStoredPromptHistory,
+  stepPromptHistory,
+  type PromptHistoryState,
+} from "./prompt-history";
 import { ShortcutsDialog } from "./ShortcutsDialog";
 import {
   findNextTurnWithTools,
@@ -44,6 +56,13 @@ import {
 import { filterCompletedTurns } from "./transcript-search";
 import { TranscriptSearchBar } from "./TranscriptSearchBar";
 import { isEditableTarget, stepFocusedTurn } from "./turn-navigation";
+import {
+  computeTurnWindow,
+  DEFAULT_TURN_WINDOW,
+  expandWindowForPosition,
+  nextTurnWindowSize,
+  TURN_WINDOW_STEP,
+} from "./turn-window";
 
 interface ConversationEffectsProps {
   turnCount: number;
@@ -176,6 +195,11 @@ export function ChatApp() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusedTurn, setFocusedTurn] = useState<number | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [firstUnreadTurn, setFirstUnreadTurn] = useState<number | null>(null);
+  const [turnWindow, setTurnWindow] = useState(DEFAULT_TURN_WINDOW);
+  const [promptHistory, setPromptHistory] = useState<PromptHistoryState>(() =>
+    createPromptHistory(),
+  );
   const [toolControl, setToolControl] = useState<ToolBlockControl>({
     generation: 0,
     expanded: null,
@@ -304,6 +328,14 @@ export function ChatApp() {
   const handleSend = useCallback(() => {
     const payloadText = text;
     const payloadAttachments = attachments.map((item) => item.payload);
+    if (payloadText.trim()) {
+      const storageKey = promptHistoryStorageKey(stateRef.current?.session);
+      setPromptHistory((prev) => {
+        const next = recordPromptEntry(prev, payloadText);
+        saveStoredPromptHistory(storageKey, next.entries);
+        return next;
+      });
+    }
     void runMutation(
       (current) =>
         client.send({
@@ -358,10 +390,57 @@ export function ChatApp() {
     [completedTurns, searchQuery],
   );
 
+  const searchActive = searchQuery.trim().length > 0;
+  const windowedSlice = useMemo(
+    () => computeTurnWindow(visibleTurns, turnWindow, searchActive),
+    [visibleTurns, turnWindow, searchActive],
+  );
+
   const visibleIndices = useMemo(
     () => visibleTurns.map((item) => item.index),
     [visibleTurns],
   );
+
+  // Seed prompt history from localStorage + completed user turns.
+  const storageKey = promptHistoryStorageKey(state?.session);
+  useEffect(() => {
+    const stored = loadStoredPromptHistory(storageKey);
+    const fromTurns = completedTurns
+      .map((turn) => extractTurnCopyText(turn, "user"))
+      .filter((user): user is string => Boolean(user && user.trim()));
+    if (stored.length === 0 && fromTurns.length === 0) return;
+    setPromptHistory((prev) => {
+      const merged = mergePromptEntries(stored, [
+        ...fromTurns,
+        ...prev.entries,
+      ]);
+      if (
+        merged.length === prev.entries.length &&
+        merged.every((entry, idx) => entry === prev.entries[idx])
+      ) {
+        return prev;
+      }
+      return {
+        entries: merged,
+        cursor:
+          prev.cursor >= prev.entries.length
+            ? merged.length
+            : Math.min(prev.cursor, merged.length),
+        draft: prev.draft,
+      };
+    });
+  }, [storageKey, completedTurns]);
+
+  // Automatically expand the turn window if keyboard navigation or unread jump
+  // focuses a turn earlier than the current tail window.
+  useEffect(() => {
+    if (focusedTurn === null || searchActive) return;
+    const pos = visibleIndices.indexOf(focusedTurn);
+    if (pos === -1) return;
+    setTurnWindow((prev) =>
+      expandWindowForPosition(visibleTurns.length, prev, pos),
+    );
+  }, [focusedTurn, searchActive, visibleIndices, visibleTurns.length]);
 
   const stepTurn = useCallback(
     (direction: "prev" | "next") => {
@@ -500,16 +579,58 @@ export function ChatApp() {
   }, [focusedTurn, visibleIndices]);
 
   const handleAtBottomChange = useCallback((atBottom: boolean) => {
-    if (atBottom) setUnreadCount(0);
+    if (atBottom) {
+      setUnreadCount(0);
+      setFirstUnreadTurn(null);
+    }
   }, []);
 
   const handleUnreadDelta = useCallback((delta: number) => {
     setUnreadCount((prev) => prev + delta);
+    setFirstUnreadTurn((prev) => {
+      if (prev !== null) return prev;
+      const total = completedRef.current.length;
+      return total > 0 ? Math.max(0, total - delta) : null;
+    });
   }, []);
 
   const clearFocusedTurn = useCallback(() => {
     setFocusedTurn(null);
   }, []);
+
+  const handleJumpToUnread = useCallback(() => {
+    if (firstUnreadTurn !== null) {
+      const pos = visibleIndices.indexOf(firstUnreadTurn);
+      if (pos !== -1) {
+        setTurnWindow((prev) =>
+          expandWindowForPosition(visibleTurns.length, prev, pos),
+        );
+      }
+      setFocusedTurn(firstUnreadTurn);
+      setUnreadCount(0);
+      setFirstUnreadTurn(null);
+      return;
+    }
+    setUnreadCount(0);
+    setFocusedTurn(null);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+  }, [firstUnreadTurn, visibleIndices, visibleTurns.length]);
+
+  const handleComposerTextChange = useCallback((nextText: string) => {
+    setText(nextText);
+    setPromptHistory((prev) => resetPromptCursor(prev));
+  }, []);
+
+  const handleStepHistory = useCallback(
+    (direction: "up" | "down"): boolean => {
+      const stepped = stepPromptHistory(promptHistory, direction, text);
+      if (!stepped) return false;
+      setPromptHistory(stepped.state);
+      setText(stepped.text);
+      return true;
+    },
+    [promptHistory, text],
+  );
 
   const handleExportMarkdown = useCallback(() => {
     const turns = completedRef.current;
@@ -574,6 +695,7 @@ export function ChatApp() {
             onCycleTheme={cycleTheme}
             onExportMarkdown={handleExportMarkdown}
             onFocusTerminal={() => void handleFocusTerminal()}
+            onJumpToUnread={handleJumpToUnread}
             onTogglePalette={() => setPaletteOpen((prev) => !prev)}
             onToggleSearch={() => {
               setSearchOpen((prev) => {
@@ -644,7 +766,46 @@ export function ChatApp() {
                 />
               )}
 
-            {visibleTurns.map(({ turn, index: idx }) => (
+            {windowedSlice.hiddenCount > 0 && (
+              <div className="rat-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-xs text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5">
+                  <HistoryIcon className="size-3.5 shrink-0" />
+                  Showing latest {windowedSlice.visibleItems.length} of{" "}
+                  {visibleTurns.length} turns
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() =>
+                      setTurnWindow((prev) =>
+                        nextTurnWindowSize(
+                          prev,
+                          visibleTurns.length,
+                          TURN_WINDOW_STEP,
+                        ),
+                      )
+                    }
+                    size="sm"
+                    type="button"
+                    variant="secondary"
+                  >
+                    Show +{Math.min(TURN_WINDOW_STEP, windowedSlice.hiddenCount)}{" "}
+                    earlier
+                  </Button>
+                  <Button
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => setTurnWindow(visibleTurns.length)}
+                    size="sm"
+                    type="button"
+                    variant="ghost"
+                  >
+                    Show all
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {windowedSlice.visibleItems.map(({ turn, index: idx }) => (
               <CompletedTurnItem
                 index={idx}
                 isFocused={focusedTurn === idx}
@@ -686,8 +847,9 @@ export function ChatApp() {
             setAttachments((prev) => prev.filter((_, i) => i !== index))
           }
           onSend={handleSend}
+          onStepHistory={handleStepHistory}
           onStop={handleStop}
-          onTextChange={setText}
+          onTextChange={handleComposerTextChange}
           state={state}
           text={text}
           uncertain={uncertain}
