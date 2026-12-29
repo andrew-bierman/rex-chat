@@ -674,7 +674,8 @@ mod tests {
         for payload in [
             br#"{"op":"replay","cursor":0,"rich":true,"limit":10}"#.as_slice(),
             br#"{"op":"events","turn_id":"t1","cursor":2}"#.as_slice(),
-            br#"{"op":"select_permission","turn_id":"t1","permission_id":1,"option_id":"allow"}"#.as_slice(),
+            br#"{"op":"select_permission","turn_id":"t1","permission_id":1,"option_id":"allow"}"#
+                .as_slice(),
             br#"{"op":"stop","turn_id":"t1"}"#.as_slice(),
             br#"{"op":"submit","text":"hi"}"#.as_slice(),
         ] {

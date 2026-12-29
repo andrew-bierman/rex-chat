@@ -206,21 +206,30 @@ mod tests {
             name: "other.md".into(),
             size: 42,
         };
-        assert!(matches!(bad_name.into_block(&none), Err(Failure::InvalidAttachment(_))));
+        assert!(matches!(
+            bad_name.into_block(&none),
+            Err(Failure::InvalidAttachment(_))
+        ));
 
         let bad_ext = Attachment::ResourceLink {
             uri: "file:///workspace/run.exe".into(),
             name: "run.exe".into(),
             size: 42,
         };
-        assert!(matches!(bad_ext.into_block(&none), Err(Failure::InvalidAttachment(_))));
+        assert!(matches!(
+            bad_ext.into_block(&none),
+            Err(Failure::InvalidAttachment(_))
+        ));
 
         let too_big = Attachment::ResourceLink {
             uri: "file:///workspace/big.txt".into(),
             name: "big.txt".into(),
             size: 16 * 1024 * 1024 + 1,
         };
-        assert!(matches!(too_big.into_block(&none), Err(Failure::InvalidAttachment(_))));
+        assert!(matches!(
+            too_big.into_block(&none),
+            Err(Failure::InvalidAttachment(_))
+        ));
 
         // Resource: requires embedded_context capability and rejects control chars.
         let res_no_cap = Attachment::Resource {
@@ -229,14 +238,19 @@ mod tests {
         };
         assert!(matches!(
             res_no_cap.into_block(&none),
-            Err(Failure::InvalidAttachment("Agent does not support embedded file context"))
+            Err(Failure::InvalidAttachment(
+                "Agent does not support embedded file context"
+            ))
         ));
 
         let res_ctrl = Attachment::Resource {
             uri: "file:///notes.txt".into(),
             text: "hello\x07world".into(),
         };
-        assert!(matches!(res_ctrl.into_block(&all), Err(Failure::InvalidAttachment(_))));
+        assert!(matches!(
+            res_ctrl.into_block(&all),
+            Err(Failure::InvalidAttachment(_))
+        ));
 
         let res_ok = Attachment::Resource {
             uri: "file:///notes.txt".into(),
@@ -251,14 +265,19 @@ mod tests {
         };
         assert!(matches!(
             img_no_cap.into_block(&none),
-            Err(Failure::InvalidAttachment("Agent does not support prompt images"))
+            Err(Failure::InvalidAttachment(
+                "Agent does not support prompt images"
+            ))
         ));
 
         let img_bad_png = Attachment::Image {
             data: STANDARD.encode(b"not-a-png"),
             mime_type: "image/png".into(),
         };
-        assert!(matches!(img_bad_png.into_block(&all), Err(Failure::InvalidAttachment(_))));
+        assert!(matches!(
+            img_bad_png.into_block(&all),
+            Err(Failure::InvalidAttachment(_))
+        ));
 
         // Valid 1x1 transparent PNG.
         const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
