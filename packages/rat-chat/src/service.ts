@@ -398,8 +398,13 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     }
 
     for (const field of ["cwd", "name"] as const) {
-      if (payload[field] !== undefined && payload[field] !== null && typeof payload[field] !== "string") {
-        return jsonResponse(400, { error: `${field} must be a string.` });
+      if (payload[field] !== undefined && payload[field] !== null) {
+        if (typeof payload[field] !== "string") {
+          return jsonResponse(400, { error: `${field} must be a string.` });
+        }
+        if (payload[field].includes("\0")) {
+          return jsonResponse(400, { error: `${field} must not contain NUL bytes.` });
+        }
       }
     }
 
@@ -642,7 +647,11 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
             // The session was removed, or its token was rotated away.
             if (controllers.get(ctrl.id) !== ctrl || currentToken() !== streamToken) {
               cleanup();
-              controller.close();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
               break;
             }
             if (closed) break;

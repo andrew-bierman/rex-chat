@@ -135,6 +135,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       port = parsed;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
+    } else if (cmd === "mirror") {
+      throw new Error(`Unexpected argument for mirror: ${arg}`);
     } else if (!stateDir) {
       stateDir = path.resolve(arg);
     } else {

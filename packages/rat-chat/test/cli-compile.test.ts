@@ -332,6 +332,32 @@ describe("compiled dist/rat-chat binary", () => {
     expect(() => parseCliArgs(["setup", "--bogus"])).toThrow("Unexpected argument for setup: --bogus");
     expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "1e2"])).toThrow("Invalid port: 1e2");
     expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "0x10"])).toThrow("Invalid port: 0x10");
+    expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "-1"])).toThrow("Invalid port: -1");
+    expect(() => parseCliArgs(["serve", "/tmp/rat-state", "--port", "65536"])).toThrow("Invalid port: 65536");
+    expect(() => parseCliArgs(["mirror", "--session", "s1"])).toThrow(
+      'Missing "--session <rex-session> --block <rex-block>" for "mirror".',
+    );
+    expect(() => parseCliArgs(["mirror", "--session", "s1", "--block", "b1", "extra"])).toThrow(
+      "Unexpected argument for mirror: extra",
+    );
+  });
+
+  test("parseCliArgs reads RAT_THEME and RAT_ORIGIN_BLOCK defaults", async () => {
+    const prevTheme = process.env.RAT_THEME;
+    const prevOrigin = process.env.RAT_ORIGIN_BLOCK;
+    try {
+      process.env.RAT_THEME = "amber";
+      process.env.RAT_ORIGIN_BLOCK = "block:env-1";
+      const { parseCliArgs } = await import("../src/cli");
+      const parsed = parseCliArgs(["open", "/tmp/rat-state"]);
+      expect(parsed.theme).toBe("amber");
+      expect(parsed.originBlock).toBe("block:env-1");
+    } finally {
+      if (prevTheme !== undefined) process.env.RAT_THEME = prevTheme;
+      else delete process.env.RAT_THEME;
+      if (prevOrigin !== undefined) process.env.RAT_ORIGIN_BLOCK = prevOrigin;
+      else delete process.env.RAT_ORIGIN_BLOCK;
+    }
   });
 
   test("hasSavedSession requires both launch.json and journal", async () => {
