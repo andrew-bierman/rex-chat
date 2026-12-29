@@ -104,7 +104,12 @@ end
 local function fresh_state_dir(block_id)
   local dir = session_state_dir(block_id)
   if file_exists(dir .. "/sock") or file_exists(dir .. "/journal") then
-    dir = session_state_dir(block_id .. "-" .. tostring(os.time()))
+    local stamp = os.time()
+    local offset = 0
+    repeat
+      dir = session_state_dir(block_id .. "-" .. tostring(stamp + offset))
+      offset = offset + 1
+    until not (file_exists(dir .. "/sock") or file_exists(dir .. "/journal"))
   end
   return dir
 end
@@ -766,7 +771,8 @@ return function(options)
 
     if type(args.state) == "string" and args.state ~= "" then
       local has_sock = file_exists(args.state .. "/sock")
-      local action = has_sock and "open" or "new"
+      local has_journal = file_exists(args.state .. "/journal")
+      local action = (has_sock or has_journal) and "open" or "new"
       local agent_cmd = (type(options.agent) == "table" and #options.agent > 0) and options.agent or (focused_info and focused_info.command or nil)
       return launch(ctx, {
         state = args.state,
