@@ -400,4 +400,30 @@ describe("Live TUI Mirror (tui-mirror)", () => {
 
     expect(sanitizeMirrorText("hi\x00\x07\x7f\x9b\tthere\r\nline 2  \n")).toBe("hi\tthere\nline 2");
   });
+
+  test("in-flight send keeps turn.active true across state syncs before the capture changes", async () => {
+    let rawText = "❯ hi\nhello\n";
+    const { state, send } = await mirror(async () => ({
+      title: "T",
+      agent: "agy",
+      rawText,
+      busy: false,
+    }));
+    const { revision } = await state();
+    const sent = await send("next question", revision);
+    expect(sent.pending).toBe("next question");
+    expect(sent.turn?.active).toBe(true);
+
+    // A poll while the terminal still shows the pre-send capture must not drop turn.active.
+    const polled = await state();
+    expect(polled.pending).toBe("next question");
+    expect(polled.turn?.active).toBe(true);
+
+    // Once the capture updates with the reply, pending clears and turn settles.
+    rawText = "❯ hi\nhello\n❯ next question\nanswer\n";
+    const done = await state();
+    expect(done.pending).toBeNull();
+    expect(done.turn).toBeNull();
+    expect(done.submission).toBe("complete");
+  });
 });

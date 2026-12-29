@@ -485,16 +485,17 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         sessionLabel = `${transcript.agent}: ${transcript.title}`;
         const converted = parseTerminalCaptureToHistory(transcript.rawText);
         const busy = Boolean(transcript.busy);
+        const nextTurnActive = busy || (pending !== null && transcript.rawText === localSentBaselineCapture);
         const changed =
           unavailable ||
           transcript.rawText !== lastRawText ||
           converted.history.length !== history.length ||
           converted.history[converted.history.length - 1]?.reply !== history[history.length - 1]?.reply ||
-          busy !== turnActive;
+          nextTurnActive !== turnActive;
         unavailable = false;
         lastRawText = transcript.rawText;
         history = converted.history;
-        turnActive = busy;
+        turnActive = nextTurnActive;
 
         if (converted.trailingUserPrompt !== null) {
           pending = converted.trailingUserPrompt;
@@ -503,6 +504,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         } else if (pending !== null && transcript.rawText !== localSentBaselineCapture) {
           pending = null;
           localSentBaselineCapture = "";
+          turnActive = busy;
           submission = "complete";
           status = busy ? "Working in live TUI…" : "Mirrored to live TUI";
         } else if (changed && pending === null) {
