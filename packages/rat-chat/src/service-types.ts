@@ -7,6 +7,7 @@ import type {
   TurnSnapshot,
 } from "./owner";
 import type { ChatStateSnapshot, OfferItem } from "./server";
+import type { StateDelta, TurnDelta } from "./state-delta";
 
 export type {
   ChatStateSnapshot,
@@ -15,6 +16,8 @@ export type {
   PermissionItem,
   PermissionOption,
   ReplayTurn,
+  StateDelta,
+  TurnDelta,
   TurnEvent,
   TurnSnapshot,
 };
@@ -82,4 +85,10 @@ export interface HostSseEvent {
     permission_id: number;
     title: string;
   };
+}
+
+/** Replaces the client's session list when events it missed are no longer held. */
+export interface HostResyncEvent {
+  type: "resync";
+  sessions: SessionSummary[];
 }

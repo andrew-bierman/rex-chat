@@ -1,11 +1,17 @@
 import type { CompletedTurn, RichEntry } from "@/api/types";
 import { Message, MessageActions, MessageContent } from "@/components/ai-elements/message";
 import { Badge } from "@/components/ui/badge";
+import { ClockIcon } from "lucide-react";
 import { memo, useMemo } from "react";
 import { CopyButton } from "./CopyButton";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { RichBlockView } from "./RichBlockView";
 import { summarizeTurnMetrics } from "./tool-block-state";
+import {
+  formatDuration,
+  formatTokenCount,
+  summarizeTurnUsage,
+} from "./turn-metrics";
 
 function extractRichEntriesText(entries: RichEntry[] | undefined, includeThoughts: boolean): string {
   if (!entries?.length) return "";
@@ -32,18 +38,32 @@ export interface CompletedTurnItemProps {
   turn: CompletedTurn;
   index: number;
   isFocused?: boolean;
+  durationMs?: number | null;
 }
 
 export const CompletedTurnItem = memo(function CompletedTurnItem({
   turn,
   index,
   isFocused = false,
+  durationMs = null,
 }: CompletedTurnItemProps) {
   const hasPrompt = Boolean(turn.prompt || (turn.content?.prompt?.length ?? 0) > 0);
   const hasReply = Boolean(turn.reply || (turn.content?.reply?.length ?? 0) > 0);
   const userCopyText = hasPrompt ? extractTurnCopyText(turn, "user") : "";
   const assistantCopyText = hasReply ? extractTurnCopyText(turn, "assistant") : "";
   const metrics = useMemo(() => summarizeTurnMetrics(turn), [turn]);
+  const usage = useMemo(
+    () => summarizeTurnUsage(turn, durationMs),
+    [turn, durationMs],
+  );
+  const tokenBreakdown = useMemo(() => {
+    const parts: string[] = [];
+    if (usage.promptTokens > 0) parts.push(`prompt ${formatTokenCount(usage.promptTokens)}`);
+    if (usage.replyTokens > 0) parts.push(`reply ${formatTokenCount(usage.replyTokens)}`);
+    if (usage.thoughtTokens > 0) parts.push(`thinking ${formatTokenCount(usage.thoughtTokens)}`);
+    if (usage.toolTokens > 0) parts.push(`tools ${formatTokenCount(usage.toolTokens)}`);
+    return parts.join(" · ");
+  }, [usage]);
 
   return (
     <div
@@ -77,6 +97,30 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
         {metrics.attachments > 0 && (
           <Badge className="rounded px-1.5 py-0 text-[10px] font-normal" variant="secondary">
             {metrics.attachments} {metrics.attachments === 1 ? "attachment" : "attachments"}
+          </Badge>
+        )}
+        {usage.codeBlocks > 0 && (
+          <Badge className="rounded px-1.5 py-0 text-[10px] font-normal" variant="secondary">
+            {usage.codeBlocks} {usage.codeBlocks === 1 ? "code block" : "code blocks"}
+          </Badge>
+        )}
+        {usage.durationMs !== null && (
+          <Badge
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+            title={`Turn duration: ${formatDuration(usage.durationMs)}`}
+            variant="outline"
+          >
+            <ClockIcon className="size-2.5 shrink-0" />
+            {formatDuration(usage.durationMs)}
+          </Badge>
+        )}
+        {usage.totalTokens > 0 && (
+          <Badge
+            className="rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+            title={tokenBreakdown ? `Estimated tokens: ${tokenBreakdown}` : "Estimated tokens"}
+            variant="outline"
+          >
+            {formatTokenCount(usage.totalTokens)}
           </Badge>
         )}
       </div>

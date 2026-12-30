@@ -7,6 +7,7 @@ const SHORTCUTS: Array<{ keys: string; description: string }> = [
   { keys: "j / k", description: "Next / previous turn" },
   { keys: "t / Shift+T", description: "Next / previous turn with tools or diffs" },
   { keys: "e", description: "Expand or collapse all tool & diff blocks" },
+  { keys: "w", description: "Toggle word wrap in Markdown code blocks" },
   { keys: "Alt+↓ / Alt+↑", description: "Next / previous turn (anywhere)" },
   { keys: "End / ⌘↓", description: "Jump to bottom & clear unread" },
   { keys: "⌘⇧C / Ctrl+Shift+C", description: "Copy latest assistant reply" },
