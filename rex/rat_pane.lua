@@ -57,7 +57,7 @@ return function(options)
     if bin then
       return bin
     end
-    error("rex-chat/rat-chat binary not found; run scripts/install-local.sh, install rex-chat on PATH or .amber/bin, or set options.bin", 0)
+    error("rex-chat/rat-chat binary not found; run PREFIX=$HOME/.local/bin scripts/install-local.sh, install rex-chat on PATH or .amber/bin, or set options.bin", 0)
   end
 
   local function assert_target_pane(ctx)
@@ -150,7 +150,7 @@ return function(options)
         command[#command + 1] = "--owner"
         command[#command + 1] = owner_bin
       elseif action == "new" or not state_has_sock() then
-        error("rat-rex-owner binary not found; run scripts/install-local.sh, install rat-rex-owner on PATH or .amber/bin, or set options.owner", 0)
+        error("rat-rex-owner binary not found; run PREFIX=$HOME/.local/bin scripts/install-local.sh, install rat-rex-owner on PATH or .amber/bin, or set options.owner", 0)
       end
       local origin_block = (type(args.origin_block) == "string" and args.origin_block ~= "")
         and args.origin_block
