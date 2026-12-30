@@ -1,19 +1,25 @@
 import { canPushSnapshot, securityHeaders } from "./http";
-import type { HostSseEvent } from "./service-types";
+import type { HostEventLog } from "./host-event-log";
+import type { HostResyncEvent, SessionSummary } from "./service-types";
+import type { ChatStateSnapshot } from "./server";
 import { stateSignature, type SessionController } from "./session-controller";
+import { createStateDeltaEncoder } from "./state-delta";
 
 export interface HostSseDeps {
   req: Request;
-  hostSseListeners: Set<(event: HostSseEvent) => void>;
+  log: HostEventLog;
+  /** The full list, for a client whose missed events are no longer held. */
+  listSessions: () => Promise<SessionSummary[]>;
   currentToken: () => string;
   keepaliveMs: number;
 }
 
 export function serveHostEvents(deps: HostSseDeps): Response {
-  const { req, hostSseListeners, currentToken, keepaliveMs } = deps;
+  const { req, log, listSessions, currentToken, keepaliveMs } = deps;
   let closed = false;
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-  let listener: ((event: HostSseEvent) => void) | null = null;
+  let unsubscribe: (() => void) | null = null;
+  let flush = () => {};
   const encoder = new TextEncoder();
   const streamToken = currentToken();
 
@@ -21,48 +27,85 @@ export function serveHostEvents(deps: HostSseDeps): Response {
     if (closed) return;
     closed = true;
     if (keepaliveTimer) clearInterval(keepaliveTimer);
-    if (listener) {
-      hostSseListeners.delete(listener);
-      listener = null;
-    }
+    unsubscribe?.();
+    unsubscribe = null;
   };
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      listener = (event: HostSseEvent) => {
-        if (closed || !canPushSnapshot(controller)) return;
+      const close = () => {
+        cleanup();
         try {
-          controller.enqueue(
-            encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
-          );
+          controller.close();
+        } catch {
+          // ignore
+        }
+      };
+      const push = (text: string) => {
+        try {
+          controller.enqueue(encoder.encode(text));
         } catch {
           cleanup();
         }
       };
 
-      hostSseListeners.add(listener);
+      const lastEventId = req.headers.get("last-event-id");
+      // Position -1 precedes every event, so an id we cannot place resyncs.
+      let position = lastEventId ? (log.parseId(lastEventId) ?? -1) : log.head;
+      let resyncing = false;
+
+      const resync = async () => {
+        resyncing = true;
+        // Events raised while listing may repeat what the list already shows.
+        // Repeating is harmless; skipping one could lose a permission request.
+        const head = log.head;
+        let sessions: SessionSummary[];
+        try {
+          sessions = await listSessions();
+        } catch {
+          close();
+          return;
+        }
+        resyncing = false;
+        if (closed) return;
+        position = head;
+        const event: HostResyncEvent = { type: "resync", sessions };
+        push(`id: ${log.id(head)}\nevent: resync\ndata: ${JSON.stringify(event)}\n\n`);
+        flush();
+      };
+
+      flush = () => {
+        // A full queue is not a lost event: `pull` flushes again once it drains.
+        if (closed || resyncing || !canPushSnapshot(controller)) return;
+        const missed = log.since(position);
+        if (missed === null) {
+          void resync();
+          return;
+        }
+        if (missed.length === 0) return;
+        position = missed[missed.length - 1].seq;
+        push(missed.map((entry) => entry.frame).join(""));
+      };
+
+      unsubscribe = log.subscribe(() => flush());
       req.signal.addEventListener("abort", cleanup);
 
-      // Initial hello comment so HTTP headers + stream open immediately
-      controller.enqueue(encoder.encode(": connected\n\n"));
+      // Open the stream at once. A new client also learns where it starts, so
+      // it can resume even if it is cut off before the first event.
+      push(lastEventId ? ": connected\n\n" : `id: ${log.id(position)}\n: connected\n\n`);
 
       keepaliveTimer = setInterval(() => {
         if (closed) return;
-        try {
-          if (currentToken() !== streamToken) {
-            cleanup();
-            try {
-              controller.close();
-            } catch {
-              // ignore
-            }
-            return;
-          }
-          controller.enqueue(encoder.encode(": keepalive\n\n"));
-        } catch {
-          cleanup();
+        if (currentToken() !== streamToken) {
+          close();
+          return;
         }
+        push(": keepalive\n\n");
       }, keepaliveMs);
+      flush();
+    },
+    pull() {
+      flush();
     },
     cancel() {
       cleanup();
@@ -86,6 +129,8 @@ export interface SessionSseDeps {
   keepaliveMs: number;
   activePollMs: number;
   idlePollMs: number;
+  /** Send each state relative to the one before instead of in full. */
+  delta?: boolean;
 }
 
 export function serveSessionEvents(deps: SessionSseDeps): Response {
@@ -126,6 +171,12 @@ export function serveSessionEvents(deps: SessionSseDeps): Response {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       let lastSig = "";
+      const encodeDelta = deps.delta ? createStateDeltaEncoder(req.headers.get("last-event-id")) : null;
+      const formatFrame = (snap: ChatStateSnapshot): string => {
+        if (!encodeDelta) return `event: state\ndata: ${JSON.stringify(snap)}\n\n`;
+        const { id, delta } = encodeDelta(snap);
+        return `id: ${id}\nevent: delta\ndata: ${JSON.stringify(delta)}\n\n`;
+      };
 
       const pushSnapshot = () => {
         if (closed || !canPushSnapshot(controller)) return;
@@ -134,7 +185,7 @@ export function serveSessionEvents(deps: SessionSseDeps): Response {
         if (sig !== lastSig) {
           lastSig = sig;
           try {
-            controller.enqueue(encoder.encode(`event: state\ndata: ${JSON.stringify(snap)}\n\n`));
+            controller.enqueue(encoder.encode(formatFrame(snap)));
           } catch {
             cleanup();
           }
