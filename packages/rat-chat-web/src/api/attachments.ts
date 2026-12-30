@@ -7,13 +7,37 @@ export const MAX_IMAGE_FILE_BYTES = 1_048_576; // 1 MiB
 export const MAX_IMAGE_DIMENSION = 4096;
 
 const TEXT_FILE_PATTERN = /\.(txt|md|csv|json|log)$/i;
+const TEXT_ENCODER = new TextEncoder();
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+const PNG_IHDR_PREFIX = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+]);
+const BASE64_CHUNK_BYTES = 8192;
+
+function utf8ByteLength(text: string): number {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) {
+      return TEXT_ENCODER.encode(text).byteLength;
+    }
+  }
+  return text.length;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_BYTES) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + BASE64_CHUNK_BYTES)));
+  }
+  return btoa(chunks.join(""));
+}
 
 export function estimatePayloadBytes(payload: AttachmentPayload): number {
   if (payload.type === "reference") {
-    return new TextEncoder().encode(payload.path).byteLength;
+    return utf8ByteLength(payload.path);
   }
   if (payload.type === "text") {
-    return new TextEncoder().encode(payload.text).byteLength;
+    return utf8ByteLength(payload.text);
   }
   // Base64 encoded image: ~3/4 of base64 length
   return Math.ceil((payload.data.length * 3) / 4);
@@ -34,6 +58,44 @@ export function canAddAttachment(
     return { ok: false, reason: "Attachments exceed the 2 MiB total limit." };
   }
   return { ok: true };
+}
+
+/**
+ * Parses PNG IHDR or JPEG SOF0/SOF1/SOF2 dimensions directly from raw bytes
+ * without base64 encode/decode overhead.
+ */
+export function imageDimensionsFromBytes(bytes: Uint8Array, mime: string): [number, number] | null {
+  if (bytes.length > MAX_IMAGE_FILE_BYTES) return null;
+
+  if (mime === "image/png") {
+    if (bytes.length < 24) return null;
+    for (let i = 0; i < PNG_IHDR_PREFIX.length; i++) {
+      if (bytes[i] !== PNG_IHDR_PREFIX[i]) return null;
+    }
+    const width = (bytes[16]! * 256 + bytes[17]!) * 65536 + (bytes[18]! * 256 + bytes[19]!);
+    const height = (bytes[20]! * 256 + bytes[21]!) * 65536 + (bytes[22]! * 256 + bytes[23]!);
+    return [width, height];
+  }
+
+  if (mime === "image/jpeg" && bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let i = 2;
+    while (i + 3 < bytes.length && bytes[i++] === 0xff) {
+      while (i < bytes.length && bytes[i] === 0xff) i++;
+      if (i >= bytes.length) break;
+      const marker = bytes[i++]!;
+      if (marker === 0xda || marker === 0xd9) break;
+      if (i + 1 >= bytes.length) break;
+      const length = (bytes[i]! << 8) | bytes[i + 1]!;
+      if (length < 2 || i + length > bytes.length) break;
+      if ((marker === 0xc0 || marker === 0xc1 || marker === 0xc2) && length >= 8) {
+        const height = (bytes[i + 3]! << 8) | bytes[i + 4]!;
+        const width = (bytes[i + 5]! << 8) | bytes[i + 6]!;
+        return [width, height];
+      }
+      i += length;
+    }
+  }
+  return null;
 }
 
 /**
@@ -63,11 +125,13 @@ export function imageDimensions(data: string, mime: string): [number, number] | 
     let i = 2;
     while (i + 3 < bytes.length && byte(i++) === 255) {
       while (i < bytes.length && byte(i) === 255) i++;
+      if (i >= bytes.length) break;
       const marker = byte(i++);
       if (marker === 218 || marker === 217) break;
+      if (i + 1 >= bytes.length) break;
       const length = short(i);
       if (length < 2 || i + length > bytes.length) break;
-      if ([192, 193, 194].includes(marker) && length >= 8) {
+      if ((marker === 192 || marker === 193 || marker === 194) && length >= 8) {
         return [short(i + 5), short(i + 3)];
       }
       i += length;
@@ -81,7 +145,7 @@ export async function readTextAttachment(file: File): Promise<DraftAttachment> {
     throw new Error("Select a UTF-8 text file (.txt, .md, .csv, .json, .log) up to 64 KiB.");
   }
   const buffer = await file.arrayBuffer();
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  const text = UTF8_FATAL_DECODER.decode(buffer);
   return {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     label: `Embed: ${file.name}`,
@@ -95,12 +159,8 @@ export async function readImageAttachment(file: File): Promise<DraftAttachment> 
     throw new Error("Select a PNG or JPEG image up to 1 MiB.");
   }
   const blob = new Uint8Array(await file.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < blob.length; i += 8192) {
-    binary += String.fromCharCode(...blob.subarray(i, i + 8192));
-  }
-  const data = btoa(binary);
-  const size = imageDimensions(data, file.type);
+  // Validate dimensions directly on raw bytes before base64 encoding or bitmap decoding.
+  const size = imageDimensionsFromBytes(blob, file.type);
   if (!size || size.some((v) => v < 1 || v > MAX_IMAGE_DIMENSION)) {
     throw new Error("Select an image up to 4,096 pixels per side.");
   }
@@ -108,6 +168,7 @@ export async function readImageAttachment(file: File): Promise<DraftAttachment> 
     const decoded = await createImageBitmap(file);
     decoded.close();
   }
+  const data = bytesToBase64(blob);
   return {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     label: `Image: ${file.name}`,

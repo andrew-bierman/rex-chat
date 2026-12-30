@@ -33,7 +33,38 @@ function isExecutable(filePath: string): boolean {
   }
 }
 
-export function findHostBinary(nameOrPath: string): string | null {
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function hostSearchDirs(): string[] {
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  const pushUnique = (dir: string) => {
+    if (dir && !seen.has(dir)) {
+      seen.add(dir);
+      dirs.push(dir);
+    }
+  };
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    pushUnique(dir);
+  }
+  const home = os.homedir();
+  pushUnique(path.join(home, ".local", "bin"));
+  pushUnique(path.join(home, ".bun", "bin"));
+  pushUnique(path.join(home, ".opencode", "bin"));
+  pushUnique(path.join(home, ".local", "share", "mise", "shims"));
+  pushUnique("/opt/homebrew/bin");
+  pushUnique("/usr/local/bin");
+  return dirs;
+}
+
+function resolveHostBinary(nameOrPath: string, searchDirs?: readonly string[]): string | null {
   if (!nameOrPath) return null;
   if (nameOrPath.startsWith("~/")) {
     const expanded = path.join(os.homedir(), nameOrPath.slice(2));
@@ -43,21 +74,7 @@ export function findHostBinary(nameOrPath: string): string | null {
     return isExecutable(nameOrPath) ? nameOrPath : null;
   }
 
-  const dirs: string[] = [];
-  const pathEnv = process.env.PATH ?? "";
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (dir) dirs.push(dir);
-  }
-  const home = os.homedir();
-  dirs.push(
-    path.join(home, ".local", "bin"),
-    path.join(home, ".bun", "bin"),
-    path.join(home, ".opencode", "bin"),
-    path.join(home, ".local", "share", "mise", "shims"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-  );
-
+  const dirs = searchDirs ?? hostSearchDirs();
   for (const dir of dirs) {
     const candidate = path.join(dir, nameOrPath);
     if (isExecutable(candidate)) {
@@ -65,6 +82,10 @@ export function findHostBinary(nameOrPath: string): string | null {
     }
   }
   return null;
+}
+
+export function findHostBinary(nameOrPath: string): string | null {
+  return resolveHostBinary(nameOrPath);
 }
 
 export function loadCustomPresets(customFile: string): PresetConfig[] {
@@ -76,6 +97,7 @@ export function loadCustomPresets(customFile: string): PresetConfig[] {
   }
   const presets: PresetConfig[] = [];
   const seenIds = new Set<string>();
+  let existingDirs: string[] | null = null;
   for (const item of parsed) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error(`Invalid preset entry in ${resolved}.`);
@@ -99,12 +121,16 @@ export function loadCustomPresets(customFile: string): PresetConfig[] {
       throw new Error(`Preset "${rec.id}" must have a non-empty string[] "command" in ${resolved}.`);
     }
     const [bin, ...args] = rec.command as string[];
+    const needsPathLookup = !bin.startsWith("~/") && !path.isAbsolute(bin);
+    if (needsPathLookup && existingDirs === null) {
+      existingDirs = hostSearchDirs().filter(isExistingDirectory);
+    }
     const preset: PresetConfig = {
       id: rec.id,
       label: rec.label,
       // The owner only runs absolute paths. A binary that is not installed yet
       // is left as written, so one missing agent does not stop the service.
-      command: [findHostBinary(bin) ?? bin, ...args],
+      command: [resolveHostBinary(bin, existingDirs ?? undefined) ?? bin, ...args],
     };
     if (rec.default_cwd !== undefined) {
       if (
@@ -125,9 +151,11 @@ export function discoverHostPresets(customFile?: string): PresetConfig[] {
   if (customFile) {
     return loadCustomPresets(customFile);
   }
+  // Resolve and filter search directories once across all built-in presets.
+  const existingDirs = hostSearchDirs().filter(isExistingDirectory);
   const found: PresetConfig[] = [];
   for (const def of BUILTIN_PRESETS) {
-    const bin = findHostBinary(def.bin);
+    const bin = resolveHostBinary(def.bin, existingDirs);
     if (bin) {
       found.push({
         id: def.id,
