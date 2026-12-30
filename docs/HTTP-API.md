@@ -17,6 +17,9 @@ rat-service start --port 7337 --public-url https://my-mac.tailnet.ts.net
 
 # Start deterministic synthetic demo mode (for App Review & offline UI tests)
 rat-service start --port 7337 --demo
+
+# Search every saved chat on this host
+rat-service search retry loop
 ```
 
 Live mode must run inside a Rex terminal block: each session's owner asks Rex to confirm the block it belongs to. Outside one, `POST /v1/sessions` returns `503` with the owner's error. Demo mode has no such requirement.
@@ -143,6 +146,46 @@ Every event carries an SSE `id`, and so does the opening frame. After a lost con
 - `event: resync` — `data: { "type": "resync", "sessions": [SessionSummary] }`. Replace your list with this one.
 
 An event just after a `resync` may repeat what the list already shows.
+
+### `GET /v1/search`
+
+Searches the prompts and replies of every saved chat on the host, including chats whose owner has exited and chats started from the Rex plugin.
+
+| Parameter | Meaning |
+| --- | --- |
+| `q` | Words and `"quoted phrases"`, at most 200 characters and 8 terms. A turn matches when its prompt and reply together contain all of them. Case is ignored, and a term also matches inside a longer word. |
+| `limit` | Sessions to return, 1 to 50 (default 20). |
+| `session` | Search only this session, and return up to 50 hits instead of 3. |
+
+**Response `200 OK`:**
+
+```json
+{
+  "query": "retry loop",
+  "results": [
+    {
+      "session": { "...": "SessionSummary" },
+      "matches": 4,
+      "hits": [
+        { "turn": 12, "field": "reply", "snippet": "…added a retry loop to the client…", "highlights": [[9, 14], [15, 19]] }
+      ]
+    }
+  ],
+  "more": false
+}
+```
+
+The most recently used session comes first, and its newest matching turn first. `matches` counts every matching turn. `turn` is the position in `history`, counted from 0. `highlights` are `[start, end)` pairs in UTF-16 units. `more` is `true` when older sessions match as well. A turn appears once it is complete. Searching does not contact any owner, so `session` shows its last known status. A `400` explains an invalid parameter.
+
+From a terminal, `rat-service search <words...>` searches the same chats without a running service. Add `--json` for scripts.
+
+### `GET /v1/sessions/:id/history`
+
+Returns completed turns, whether or not the session's owner is running. Without `before` you get the newest ones; pass the last response's `from` as `before` to go further back. `limit` is 1 to 200 (default 50). A page of very long turns can be shorter than `limit`; you have reached the start when `from` is `0`.
+
+```json
+{ "from": 20, "total": 70, "turns": [{ "prompt": "...", "reply": "..." }] }
+```
 
 ---
 
