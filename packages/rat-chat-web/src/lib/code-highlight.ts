@@ -186,6 +186,20 @@ function fastHash(text: string): string {
   return `${text.length}:${(h >>> 0).toString(36)}`;
 }
 
+export function languageFromPath(filePath?: string | null): string | undefined {
+  if (!filePath) return undefined;
+  const withoutQuery = filePath.split(/[?#]/)[0];
+  const base = withoutQuery.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  if (!base) return undefined;
+  if (base === "dockerfile" || base.startsWith("dockerfile.")) return "bash";
+  if (base === "makefile" || base === "gnumakefile") return "bash";
+  if (base === "cargo.lock") return "toml";
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) return undefined;
+  const ext = base.slice(dot + 1);
+  return ext in LANGUAGE_MAP ? ext : undefined;
+}
+
 export function normalizeCodeLanguage(raw?: string | null): NormalizedLanguage {
   if (!raw) return { id: "text", label: "Plain text" };
   const cleaned = raw

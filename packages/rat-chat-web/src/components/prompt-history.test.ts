@@ -60,6 +60,18 @@ describe("prompt-history", () => {
     expect(state.entries).toEqual(["one", "two"]);
     expect(state.cursor).toBe(2);
     expect(state.draft).toBe("");
+
+    // Consecutive duplicate and blank prompts preserve existing entries reference.
+    const sameRef = state.entries;
+    const afterDup = recordPromptEntry(state, "two");
+    expect(afterDup.entries).toBe(sameRef);
+    const afterBlank = recordPromptEntry(afterDup, "   ");
+    expect(afterBlank.entries).toBe(sameRef);
+
+    // Respects maxEntries cap when appending new entries.
+    const capped = recordPromptEntry(state, "three", 2);
+    expect(capped.entries).toEqual(["two", "three"]);
+    expect(capped.cursor).toBe(2);
   });
 
   test("canStepHistoryFromTextarea respects multiline cursor positions and selections", () => {
@@ -78,5 +90,10 @@ describe("prompt-history", () => {
     expect(canStepHistoryFromTextarea(multiline, 14, 14, "down")).toBe(true);
     // With active selection
     expect(canStepHistoryFromTextarea(multiline, 0, 3, "up")).toBe(false);
+    // Exact boundary right at first/last newline
+    expect(canStepHistoryFromTextarea(multiline, 5, 5, "up")).toBe(true);
+    expect(canStepHistoryFromTextarea(multiline, 6, 6, "up")).toBe(false);
+    expect(canStepHistoryFromTextarea(multiline, 11, 11, "down")).toBe(false);
+    expect(canStepHistoryFromTextarea(multiline, 12, 12, "down")).toBe(true);
   });
 });

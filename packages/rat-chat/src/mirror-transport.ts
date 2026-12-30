@@ -27,8 +27,15 @@ export type MirrorProcessRunner = (
   timeoutMs?: number,
 ) => Promise<string>;
 
+let cachedMirrorPathInput: string | null = null;
+let cachedMirrorPathHome: string | null = null;
+let cachedMirrorPathValue = "";
+
 function buildMirrorPath(existingPath = process.env.PATH ?? ""): string {
   const home = os.homedir();
+  if (existingPath === cachedMirrorPathInput && home === cachedMirrorPathHome) {
+    return cachedMirrorPathValue;
+  }
   const extraDirs = [
     path.join(home, ".local", "bin"),
     path.join(home, ".bun", "bin"),
@@ -40,13 +47,29 @@ function buildMirrorPath(existingPath = process.env.PATH ?? ""): string {
   ];
   const seen = new Set<string>();
   const dirs: string[] = [];
-  for (const dir of [...existingPath.split(path.delimiter), ...extraDirs]) {
+  for (const dir of existingPath.split(path.delimiter)) {
     if (dir && !seen.has(dir)) {
       seen.add(dir);
       dirs.push(dir);
     }
   }
-  return dirs.join(path.delimiter);
+  for (const dir of extraDirs) {
+    if (dir && !seen.has(dir)) {
+      seen.add(dir);
+      dirs.push(dir);
+    }
+  }
+  const joined = dirs.join(path.delimiter);
+  cachedMirrorPathInput = existingPath;
+  cachedMirrorPathHome = home;
+  cachedMirrorPathValue = joined;
+  return joined;
+}
+
+function decodeChunks(chunks: Buffer[]): string {
+  if (chunks.length === 0) return "";
+  if (chunks.length === 1) return chunks[0]!.toString("utf8");
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function resolveBinary(name: string, macAppFallbacks: string[] = []): string {
@@ -118,10 +141,10 @@ function runProcess(
       settled = true;
       clearTimeout(timer);
       if (code !== 0) {
-        reject(new Error(`${path.basename(bin)} ${args[0] ?? ""} failed (${code}): ${Buffer.concat(stderr).toString("utf8").trim()}`));
+        reject(new Error(`${path.basename(bin)} ${args[0] ?? ""} failed (${code}): ${decodeChunks(stderr).trim()}`));
         return;
       }
-      resolve(Buffer.concat(stdout).toString("utf8"));
+      resolve(decodeChunks(stdout));
     });
     if (stdinData !== undefined && child.stdin) {
       // A child that exits before reading its input raises EPIPE here. The
@@ -132,6 +155,8 @@ function runProcess(
     }
   });
 }
+
+const BUSY_STATUS_RE = /working|running|busy|thinking|streaming|generating/i;
 
 export interface RexTerminalMirrorOptions {
   sessionId: string;
@@ -150,6 +175,8 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
   private readonly agent?: string;
   private readonly titleTtlMs: number;
   private readonly exec: MirrorProcessRunner;
+  private readonly statusBody: string;
+  private readonly titleBody: string;
   private cachedRexBin: string | null = null;
   private cachedTitle: { value: string; expiresAt: number } | null = null;
 
@@ -160,6 +187,20 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
     this.agent = options.agent;
     this.titleTtlMs = options.titleTtlMs ?? 5_000;
     this.exec = options.exec ?? runProcess;
+    this.statusBody = JSON.stringify({
+      session_id: this.sessionId,
+      block_id: this.blockId,
+      flavor: "com.superlogical.terminal",
+      method: "program_status",
+      params: {},
+    });
+    this.titleBody = JSON.stringify({
+      session_id: this.sessionId,
+      block_id: this.blockId,
+      flavor: "com.superlogical.terminal",
+      method: "title",
+      params: {},
+    });
   }
 
   private rexArgs(subArgs: string[]): string[] {
@@ -229,14 +270,6 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
     const now = Date.now();
     const useCachedTitle = this.cachedTitle !== null && now < this.cachedTitle.expiresAt;
 
-    const statusBody = JSON.stringify({
-      session_id: this.sessionId,
-      block_id: this.blockId,
-      flavor: "com.superlogical.terminal",
-      method: "program_status",
-      params: {},
-    });
-
     const capturePromise = this.exec(
       rex,
       this.rexArgs(["capture", "-s", this.sessionId, "-b", this.blockId, "--trim", "--unwrap"]),
@@ -244,7 +277,7 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
     const statusPromise = this.exec(
       rex,
       this.rexArgs(["api", "call", "--session", this.sessionId, "block.method", "-"]),
-      statusBody,
+      this.statusBody,
       2000,
     );
     const titlePromise = useCachedTitle
@@ -252,13 +285,7 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
       : this.exec(
           rex,
           this.rexArgs(["api", "call", "--session", this.sessionId, "block.method", "-"]),
-          JSON.stringify({
-            session_id: this.sessionId,
-            block_id: this.blockId,
-            flavor: "com.superlogical.terminal",
-            method: "title",
-            params: {},
-          }),
+          this.titleBody,
           2000,
         );
 
@@ -296,9 +323,7 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
         const parsedStatus = JSON.parse(statusRes.value) as { statuses?: Array<{ status?: unknown }> };
         if (Array.isArray(parsedStatus.statuses)) {
           busy = parsedStatus.statuses.some(
-            (s) =>
-              typeof s?.status === "string" &&
-              /working|running|busy|thinking|streaming|generating/i.test(s.status),
+            (s) => typeof s?.status === "string" && BUSY_STATUS_RE.test(s.status),
           );
         }
       } catch {

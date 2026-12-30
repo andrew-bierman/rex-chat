@@ -1449,3 +1449,27 @@
 .dark .rat-tok-hunk {
   color: oklch(0.76 0.14 252);
 }
+
+@keyframes rat-shimmer {
+  from {
+    background-position: 100% center;
+  }
+  to {
+    background-position: 0% center;
+  }
+}
+
+.rat-shimmer {
+  background-position: 100% center;
+  animation: rat-shimmer var(--shimmer-duration, 2s) linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rat-shimmer {
+    animation: none;
+    background-image: none !important;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    color: var(--color-muted-foreground);
+  }
+}

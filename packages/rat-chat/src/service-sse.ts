@@ -5,6 +5,10 @@ import type { ChatStateSnapshot } from "./server";
 import { stateSignature, type SessionController } from "./session-controller";
 import { createStateDeltaEncoder } from "./state-delta";
 
+const TEXT_ENCODER = new TextEncoder();
+const KEEPALIVE_BYTES = TEXT_ENCODER.encode(": keepalive\n\n");
+const CONNECTED_BYTES = TEXT_ENCODER.encode(": connected\n\n");
+
 export interface HostSseDeps {
   req: Request;
   log: HostEventLog;
@@ -20,7 +24,6 @@ export function serveHostEvents(deps: HostSseDeps): Response {
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   let unsubscribe: (() => void) | null = null;
   let flush = () => {};
-  const encoder = new TextEncoder();
   const streamToken = currentToken();
 
   const cleanup = () => {
@@ -41,13 +44,14 @@ export function serveHostEvents(deps: HostSseDeps): Response {
           // ignore
         }
       };
-      const push = (text: string) => {
+      const pushBytes = (bytes: Uint8Array) => {
         try {
-          controller.enqueue(encoder.encode(text));
+          controller.enqueue(bytes);
         } catch {
           cleanup();
         }
       };
+      const push = (text: string) => pushBytes(TEXT_ENCODER.encode(text));
 
       const lastEventId = req.headers.get("last-event-id");
       // Position -1 precedes every event, so an id we cannot place resyncs.
@@ -92,7 +96,11 @@ export function serveHostEvents(deps: HostSseDeps): Response {
 
       // Open the stream at once. A new client also learns where it starts, so
       // it can resume even if it is cut off before the first event.
-      push(lastEventId ? ": connected\n\n" : `id: ${log.id(position)}\n: connected\n\n`);
+      if (lastEventId) {
+        pushBytes(CONNECTED_BYTES);
+      } else {
+        push(`id: ${log.id(position)}\n: connected\n\n`);
+      }
 
       keepaliveTimer = setInterval(() => {
         if (closed) return;
@@ -100,7 +108,7 @@ export function serveHostEvents(deps: HostSseDeps): Response {
           close();
           return;
         }
-        push(": keepalive\n\n");
+        pushBytes(KEEPALIVE_BYTES);
       }, keepaliveMs);
       flush();
     },
@@ -167,7 +175,6 @@ export function serveSessionEvents(deps: SessionSseDeps): Response {
   unsubscribe = ctrl.subscribe(onNotify);
   req.signal.addEventListener("abort", cleanup);
 
-  const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       let lastSig = "";
@@ -185,7 +192,7 @@ export function serveSessionEvents(deps: SessionSseDeps): Response {
         if (sig !== lastSig) {
           lastSig = sig;
           try {
-            controller.enqueue(encoder.encode(formatFrame(snap)));
+            controller.enqueue(TEXT_ENCODER.encode(formatFrame(snap)));
           } catch {
             cleanup();
           }
@@ -195,7 +202,7 @@ export function serveSessionEvents(deps: SessionSseDeps): Response {
       keepaliveTimer = setInterval(() => {
         if (closed) return;
         try {
-          controller.enqueue(encoder.encode(": keepalive\n\n"));
+          controller.enqueue(KEEPALIVE_BYTES);
         } catch {
           cleanup();
         }

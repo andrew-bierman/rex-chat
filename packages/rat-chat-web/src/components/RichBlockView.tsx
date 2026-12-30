@@ -20,8 +20,10 @@ import {
   TerminalSquareIcon,
 } from "lucide-react";
 import { memo, useMemo, useState } from "react";
+import { languageFromPath } from "@/lib/code-highlight";
 import { CopyButton } from "./CopyButton";
 import { DiffView } from "./DiffView";
+import { MarkdownCodeBlock } from "./MarkdownCodeBlock";
 import { MarkdownMessage } from "./MarkdownMessage";
 import {
   shouldAutoCollapseTool,
@@ -187,19 +189,18 @@ export const RichBlockView = memo(function RichBlockView({
     const resource = (block.resource as { uri?: string; text?: string } | undefined) ?? block;
     const uri = typeof resource.uri === "string" ? resource.uri : undefined;
     const text = typeof resource.text === "string" ? resource.text : undefined;
+    const language = languageFromPath(uri);
     return (
-      <div className="rat-glass-surface rounded-lg p-2.5 space-y-2">
-        <div className="flex items-center justify-between gap-1.5 text-xs text-muted-foreground">
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-1.5 px-0.5 text-xs text-muted-foreground">
           <div className="flex min-w-0 items-center gap-1.5">
             <FileCode2Icon className="size-3.5 shrink-0" />
             <span className="font-mono truncate">{uri || "Embedded file"}</span>
           </div>
-          {text !== undefined && <CopyButton label="Copy file content" text={text} />}
+          {text === undefined && uri && <CopyButton label="Copy file URI" text={uri} />}
         </div>
         {text !== undefined && (
-          <pre className="max-h-56 overflow-auto rounded bg-muted/60 p-2 font-mono text-xs text-foreground">
-            {text}
-          </pre>
+          <MarkdownCodeBlock code={text} language={language} />
         )}
       </div>
     );

@@ -135,16 +135,16 @@ impl StdioAcp {
         text: &str,
         attachments: Vec<Attachment>,
     ) -> Result<Vec<ContentBlock>, Failure> {
+        let has_text = !text.trim().is_empty();
         if attachments.len() > 8
             || text.len() > 64 * 1024
             || text.contains('\0')
-            || (text.trim().is_empty() && attachments.is_empty())
+            || (!has_text && attachments.is_empty())
         {
             return Err(Failure::InvalidAttachment("Invalid ACP prompt"));
         }
-        let mut blocks =
-            Vec::with_capacity(attachments.len() + usize::from(!text.trim().is_empty()));
-        if !text.trim().is_empty() {
+        let mut blocks = Vec::with_capacity(attachments.len() + usize::from(has_text));
+        if has_text {
             blocks.push(text.into());
         }
         for attachment in attachments {
@@ -238,9 +238,10 @@ impl StdioAcp {
                                 return Ok(());
                             }
                         };
+                        let session_id = session.to_string();
                         if setup_tx
                             .send(Ok((
-                                session.to_string(),
+                                session_id.clone(),
                                 init.agent_capabilities.prompt_capabilities,
                             )))
                             .is_err()
@@ -257,7 +258,7 @@ impl StdioAcp {
                                 Either::Left((Some(request), _)) => request,
                                 _ => break,
                             };
-                            if request.session != session.to_string() {
+                            if request.session != session_id {
                                 let _ = request.reply.send(Err(Failure::AgentFailed));
                                 break;
                             }
