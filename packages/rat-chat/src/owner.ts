@@ -130,12 +130,16 @@ export class OwnerClient {
     options: { rich?: boolean; timeoutMs?: number } = {},
   ): Promise<OwnerEnvelope<T>> {
     const payload = JSON.stringify({ op, ...fields });
-    const bytes = Buffer.byteLength(payload, "utf8");
     const limit = options.rich ? RICH_REQUEST_LIMIT : STANDARD_REQUEST_LIMIT;
-    if (bytes > limit) {
-      return Promise.reject(
-        new OwnerError(`Request exceeds ${limit} byte owner limit (${bytes} bytes).`, "limit"),
-      );
+    // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes; only scan the
+    // string for exact UTF-8 byte length when the upper bound can exceed `limit`.
+    if (payload.length * 3 > limit) {
+      const bytes = Buffer.byteLength(payload, "utf8");
+      if (bytes > limit) {
+        return Promise.reject(
+          new OwnerError(`Request exceeds ${limit} byte owner limit (${bytes} bytes).`, "limit"),
+        );
+      }
     }
 
     const timeout = options.timeoutMs ?? (op === "submit" ? this.submitTimeoutMs : this.timeoutMs);
@@ -154,7 +158,9 @@ export class OwnerClient {
         reject(err);
       };
 
-      socket.setTimeout(timeout);
+      if (timeout > 0) {
+        socket.setTimeout(timeout);
+      }
 
       socket.on("connect", () => {
         socket.end(payload, "utf8");
@@ -184,7 +190,12 @@ export class OwnerClient {
         if (settled) return;
         settled = true;
         try {
-          const raw = Buffer.concat(chunks).toString("utf8");
+          const raw =
+            chunks.length === 1
+              ? chunks[0]!.toString("utf8")
+              : chunks.length === 0
+                ? ""
+                : Buffer.concat(chunks, totalBytes).toString("utf8");
           const parsed = JSON.parse(raw) as unknown;
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             reject(new OwnerError("Invalid owner response envelope.", "protocol"));
