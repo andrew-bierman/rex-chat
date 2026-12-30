@@ -519,9 +519,14 @@ impl Interaction {
         turn.last_activity.elapsed() > if turn.stopping { stopping } else { idle }
     }
 
-    /// Ends a turn the agent answered with an error. The partial reply is kept
-    /// with the error appended. An error that answers a stop is a cancellation.
-    pub(super) fn fail(&self, message: &str) -> Option<(String, Vec<Value>, bool)> {
+    /// Ends a turn that failed. The partial reply is kept with `note` appended,
+    /// and `error` is what live views show. A failure after a stop is a
+    /// cancellation.
+    pub(super) fn fail(
+        &self,
+        note: &str,
+        error: &'static str,
+    ) -> Option<(String, Vec<Value>, bool)> {
         let stopping = {
             let mut state = self.0.lock().unwrap();
             let turn = state
@@ -530,36 +535,30 @@ impl Interaction {
                 .filter(|turn| turn.connection.is_some())?;
             if !turn.stopping {
                 let gap = if turn.reply.is_empty() { "" } else { "\n\n" };
-                let note = format!("{gap}[The agent reported an error: {message}]");
-                turn.message(note.into(), "assistant");
+                turn.message(format!("{gap}{note}").into(), "assistant");
             }
             turn.stopping
         };
         let reason = stopping.then_some(StopReason::Cancelled);
-        let (text, blocks) = self.finish(reason, None)?;
+        let (text, blocks) = self.finish(reason)?;
         if !stopping {
             if let Some(turn) = self.0.lock().unwrap().turn.as_mut() {
-                turn.error = Some("Agent reported an error");
+                turn.error = Some(error);
             }
         }
         Some((text, blocks, stopping))
     }
 
-    pub(super) fn finish(
-        &self,
-        reason: Option<StopReason>,
-        error: Option<&'static str>,
-    ) -> Option<(String, Vec<Value>)> {
+    pub(super) fn finish(&self, reason: Option<StopReason>) -> Option<(String, Vec<Value>)> {
         let mut state = self.0.lock().unwrap();
         let turn = state.turn.as_mut()?;
         turn.connection.take()?;
         turn.cancel_permissions();
         turn.stopping = false;
         turn.stop_reason = reason;
-        turn.error = error;
         let text = std::mem::take(&mut turn.reply);
         let blocks = std::mem::take(&mut turn.blocks);
-        error.is_none().then_some((text, blocks))
+        Some((text, blocks))
     }
 }
 

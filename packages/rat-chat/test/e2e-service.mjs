@@ -239,6 +239,23 @@ const scenarios = {
     assert.match(next.history[1].reply, /are you there/);
   },
 
+  async "a turn cut short by a crash does not lose the chat"({ svc }) {
+    const s = await svc.create();
+    const died = await s.ask("EXIT_DURING_REPLY", 1);
+    assert.match(died.history[0].reply, /^HALF_DONE\s+\[The agent stopped before/);
+    assert.equal(died.blocked, false);
+    assert.match((await s.ask("new agent", 2)).history[1].reply, /new agent/);
+
+    await s.send("HANG");
+    await until("running turn", async () => liveText(await s.state()).includes("HANGING"));
+    process.kill(ownerPid(path.join(svc.sessions, s.id)), "SIGKILL");
+    const resumed = await s.act("resume");
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    const next = await s.ask("new owner", 4);
+    assert.match(next.history[2].reply, /^\[This turn was interrupted/);
+    assert.match(next.history[3].reply, /new owner/);
+  },
+
   async "saved chats stay searchable after their owner exits"({ svc }) {
     const s = await svc.create();
     await s.ask("find the xylophone", 1);
@@ -331,11 +348,10 @@ const scenarios = {
       })(),
       (async () => {
         await silent.send("HANG");
-        const ended = await until("idle limit", async () => {
-          const s = await silent.state();
-          return s.submission === "uncertain" && s;
-        });
-        assert.equal(ended.blocked, true);
+        const ended = await silent.settled(1);
+        assert.match(ended.history[0].reply, /^HANGING\s+\[The agent stopped responding/);
+        assert.equal(ended.blocked, false);
+        assert.match((await silent.ask("still there", 2)).history[1].reply, /still there/);
       })(),
     ]);
   },

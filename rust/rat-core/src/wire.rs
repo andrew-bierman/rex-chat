@@ -44,6 +44,8 @@ const TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long an agent may stay silent after `session/cancel`.
 const STOP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const TURN_POLL: Duration = Duration::from_millis(250);
+const AGENT_STOPPED: &str = "[The agent stopped before finishing this turn. It may have done part of the work. The message was not sent again.]";
+const AGENT_SILENT: &str = "[The agent stopped responding, so this turn was ended. It may have done part of the work. The message was not sent again.]";
 
 fn turn_idle_timeout() -> Duration {
     std::env::var("RAT_TURN_IDLE_SECS")
@@ -268,7 +270,7 @@ impl StdioAcp {
                             interaction.begin(session.clone(), connection.clone());
                             let result = match prompt.await {
                                 Ok(response) => interaction
-                                    .finish(Some(response.stop_reason), None)
+                                    .finish(Some(response.stop_reason))
                                     .map(|(text, blocks)| {
                                         (
                                             PromptReply {
@@ -283,15 +285,19 @@ impl StdioAcp {
                                 // The agent answered, so the outcome is known: this turn
                                 // failed. Record it and keep the session usable.
                                 Err(error) if !connection_lost(&error) => interaction
-                                    .fail(&agent_error_text(&error))
+                                    .fail(
+                                        &format!(
+                                            "[The agent reported an error: {}]",
+                                            agent_error_text(&error)
+                                        ),
+                                        "Agent reported an error",
+                                    )
                                     .map(|(text, blocks, cancelled)| {
                                         (PromptReply { text, cancelled }, blocks)
                                     })
                                     .ok_or(Failure::AgentFailed),
-                                Err(_) => {
-                                    interaction.finish(None, Some("ACP prompt failed"));
-                                    Err(Failure::AgentFailed)
-                                }
+                                // `send` ends the turn once this agent is gone.
+                                Err(_) => Err(Failure::AgentFailed),
                             };
                             let failed = result.is_err();
                             let _ = request.reply.send(result);
@@ -350,6 +356,10 @@ impl StdioAcp {
         })
     }
 
+    /// Sends one prompt and waits for the turn to end. An agent that exits or
+    /// stays silent past its limit is shut down, which ends its turn for certain,
+    /// so what it said is returned as the reply. The next prompt needs
+    /// `restore_exact` first.
     pub fn send(&mut self, session: &str, blocks: Vec<ContentBlock>) -> Reply {
         let worker = self.worker.as_ref().ok_or(Failure::AgentFailed)?;
         let (reply, response) = mpsc::sync_channel(1);
@@ -363,22 +373,28 @@ impl StdioAcp {
             .map_err(|_| Failure::AgentFailed)?;
         let idle_limit = turn_idle_timeout();
         let sent = Instant::now();
-        loop {
+        let note = loop {
             match response.recv_timeout(TURN_POLL) {
-                Ok(result) => return result,
+                Ok(Ok(reply)) => return Ok(reply),
                 Err(RecvTimeoutError::Timeout)
                     if !self.interaction.stalled(
                         sent,
                         idle_limit,
                         STOP_IDLE_TIMEOUT.min(idle_limit),
                     ) => {}
-                Err(_) => {
-                    drop(self.worker.take());
-                    self.interaction
-                        .finish(None, Some("ACP prompt timed out or disconnected"));
-                    return Err(Failure::AgentFailed);
-                }
+                Err(RecvTimeoutError::Timeout) => break AGENT_SILENT,
+                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => break AGENT_STOPPED,
             }
-        }
+        };
+        drop(self.worker.take());
+        let (text, blocks, cancelled) = self
+            .interaction
+            .fail(note, "The agent stopped before finishing")
+            // The agent exited before the prompt reached it, so no turn began.
+            .unwrap_or_else(|| {
+                let block = json!({"source":"assistant","content":{"type":"text","text":note}});
+                (note.to_owned(), vec![block], false)
+            });
+        Ok((PromptReply { text, cancelled }, blocks))
     }
 }
