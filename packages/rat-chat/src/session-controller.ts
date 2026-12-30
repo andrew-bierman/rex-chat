@@ -47,7 +47,9 @@ export function promptTextError(text: unknown): string | null {
   if (typeof text !== "string" || text.includes("\0") || !text.isWellFormed()) {
     return "Invalid message text.";
   }
-  if (Buffer.byteLength(text, "utf8") > MAX_PROMPT_BYTES) {
+  // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes; only scan for exact
+  // UTF-8 byte length when the upper bound can exceed MAX_PROMPT_BYTES.
+  if (text.length * 3 > MAX_PROMPT_BYTES && Buffer.byteLength(text, "utf8") > MAX_PROMPT_BYTES) {
     return "Message is too long. Send at most 64 KiB of text, or attach a file.";
   }
   return null;
@@ -105,7 +107,13 @@ export function stateSignature(snap: ChatStateSnapshot): string {
   const turnKey = snap.turn
     ? `${snap.turn.id}:${snap.turn.active}:${snap.turn.stopping}:${snap.turn.cursor}:${snap.turn.stop_reason ?? ""}:${snap.turn.error ?? ""}:${snap.turn.events?.length ?? 0}`
     : "null";
-  const offerKey = snap.offers.map((o) => `${o.turn_id}:${o.permission_id}:${o.option_id}`).join(",");
+  let offerKey = "";
+  const offers = snap.offers;
+  for (let i = 0; i < offers.length; i += 1) {
+    const o = offers[i]!;
+    if (i > 0) offerKey += ",";
+    offerKey += `${o.turn_id}:${o.permission_id}:${o.option_id}`;
+  }
   return `${snap.revision}|${snap.status}|${snap.blocked}|${snap.pending ?? ""}|${snap.pending_files}|${snap.submission ?? ""}|${snap.history.length}|${turnKey}|${offerKey}`;
 }
 
@@ -165,33 +173,115 @@ export function createChatStateDeltaFormatter(): (snap: ChatStateSnapshot) => Ch
   };
 }
 
+const UNICODE_WS_RE = /\s/;
+
+function isWhitespaceCode(code: number): boolean {
+  if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) return true;
+  if (code < 0x80) return false;
+  return UNICODE_WS_RE.test(String.fromCharCode(code));
+}
+
+function stripTrailingHighSurrogate(prefix: string): string {
+  if (prefix.length === 0) return prefix;
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? prefix.slice(0, -1) : prefix;
+}
+
 export function truncatePreview(text: string, maxLen = 120): string {
-  const compact = text.replace(/\s+/g, " ").trim();
-  if (compact.length <= maxLen) return compact;
-  // Cutting between the halves of a surrogate pair leaves invalid Unicode.
-  return compact.slice(0, maxLen - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  if (maxLen < 2) {
+    const compact = text.replace(/\s+/g, " ").trim();
+    if (compact.length <= maxLen) return compact;
+    return compact.slice(0, maxLen - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  }
+
+  let out = "";
+  let pendingSpace = false;
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (isWhitespaceCode(code)) {
+      if (out.length > 0) pendingSpace = true;
+      i += 1;
+      continue;
+    }
+    if (pendingSpace) {
+      out += " ";
+      pendingSpace = false;
+      if (out.length > maxLen) {
+        return `${stripTrailingHighSurrogate(out.slice(0, maxLen - 1))}…`;
+      }
+    }
+    const runStart = i;
+    i += 1;
+    const scanLimit = Math.min(len, runStart + (maxLen + 1 - out.length));
+    while (i < scanLimit && !isWhitespaceCode(text.charCodeAt(i))) {
+      i += 1;
+    }
+    out += text.slice(runStart, i);
+    if (out.length > maxLen) {
+      return `${stripTrailingHighSurrogate(out.slice(0, maxLen - 1))}…`;
+    }
+  }
+  return out;
+}
+
+function previewFromTurnEvents(events: TurnSnapshot["events"], maxLen = 120): string {
+  let out = "";
+  let pendingSpace = false;
+  for (let e = 0; e < events.length; e += 1) {
+    const event = events[e]!;
+    if (event.kind !== "assistant_text" || typeof event.text !== "string") continue;
+    const text = event.text;
+    const len = text.length;
+    let i = 0;
+    while (i < len) {
+      const code = text.charCodeAt(i);
+      if (isWhitespaceCode(code)) {
+        if (out.length > 0) pendingSpace = true;
+        i += 1;
+        continue;
+      }
+      if (pendingSpace) {
+        out += " ";
+        pendingSpace = false;
+        if (out.length > maxLen) {
+          return `${stripTrailingHighSurrogate(out.slice(0, maxLen - 1))}…`;
+        }
+      }
+      const runStart = i;
+      i += 1;
+      const scanLimit = Math.min(len, runStart + (maxLen + 1 - out.length));
+      while (i < scanLimit && !isWhitespaceCode(text.charCodeAt(i))) {
+        i += 1;
+      }
+      out += text.slice(runStart, i);
+      if (out.length > maxLen) {
+        return `${stripTrailingHighSurrogate(out.slice(0, maxLen - 1))}…`;
+      }
+    }
+  }
+  return out;
 }
 
 export function extractPreview(history: ReplayTurn[], turn: TurnSnapshot | null, pending: string | null): string {
-  if (pending && pending.trim().length > 0) {
-    return truncatePreview(pending);
+  if (pending) {
+    const preview = truncatePreview(pending);
+    if (preview.length > 0) return preview;
   }
-  if (turn && Array.isArray(turn.events)) {
-    const chunks = turn.events
-      .filter((e) => e.kind === "assistant_text" && typeof e.text === "string")
-      .map((e) => e.text ?? "");
-    const joined = chunks.join("");
-    if (joined.trim().length > 0) {
-      return truncatePreview(joined);
-    }
+  if (turn && Array.isArray(turn.events) && turn.events.length > 0) {
+    const preview = previewFromTurnEvents(turn.events);
+    if (preview.length > 0) return preview;
   }
   if (history.length > 0) {
     const last = history[history.length - 1];
-    if (last?.reply && last.reply.trim().length > 0) {
-      return truncatePreview(last.reply);
+    if (last?.reply) {
+      const replyPreview = truncatePreview(last.reply);
+      if (replyPreview.length > 0) return replyPreview;
     }
-    if (last?.prompt && last.prompt.trim().length > 0) {
-      return truncatePreview(last.prompt);
+    if (last?.prompt) {
+      const promptPreview = truncatePreview(last.prompt);
+      if (promptPreview.length > 0) return promptPreview;
     }
   }
   return "";
@@ -379,7 +469,7 @@ export class OwnerSessionController implements SessionController {
         throw new OwnerError("Invalid replay cursor from owner.", "protocol");
       }
       if (turns.length > 0) {
-        this.history = [...this.history, ...turns];
+        this.history = this.history.length === 0 ? turns.slice() : this.history.concat(turns);
         this.touch();
       }
       this.historyCursor = replay.cursor;
