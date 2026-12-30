@@ -10,6 +10,7 @@ import { OwnerClient, RICH_REQUEST_LIMIT } from "./owner";
 import { authorizeBearer, formatHostUrl, loadOrCreateServiceConfig, watchServiceToken } from "./service-auth";
 import { createHistoryRoutes } from "./service-history";
 import { discoverHostPresets, toPublicPresets } from "./service-presets";
+import { createSessionResumer } from "./service-resume";
 import { createSessionScanner, writeSessionMeta } from "./service-scanner";
 import { startOwnerProcess, type OwnerProcess, type SpawnOwnerParams } from "./service-spawner";
 import { serveHostEvents, serveSessionEvents } from "./service-sse";
@@ -257,6 +258,17 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     return controllers.get(id) ?? null;
   }
 
+  const resumeSession = createSessionResumer({
+    demo,
+    sessionsDir,
+    ownerBin,
+    ownerStartTimeoutMs,
+    controllers,
+    listSessionIds,
+    resolveController,
+    getHostLocation: () => hostLocation,
+  });
+
   const server = Bun.serve({
     hostname: host,
     port: options.port ?? 0,
@@ -321,7 +333,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         return history.search(url.searchParams, req.signal);
       }
 
-      const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/(state|events|history|send|permission|stop)$/);
+      const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/(state|events|history|resume|send|permission|stop)$/);
       if (sessionMatch) {
         let sessionId: string;
         try {
@@ -342,6 +354,10 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         const action = sessionMatch[2];
         if (action === "history" && req.method === "GET") {
           return history.page(sessionId, url.searchParams);
+        }
+        if (action === "resume" && req.method === "POST") {
+          const res = await resumeSession(sessionId);
+          return jsonResponse(res.status, res.body);
         }
         const ctrl = await resolveController(sessionId);
         if (!ctrl) {

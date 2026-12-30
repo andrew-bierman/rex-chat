@@ -79,6 +79,8 @@ export interface CreateSessionResponse {
   state: ChatStateSnapshot;
 }
 
+export type ResumeSessionResponse = CreateSessionResponse;
+
 export interface HostSseEvent {
   type: "session_created" | "session_updated" | "permission_requested";
   session: SessionSummary;
