@@ -15,6 +15,19 @@ const MAX_HITS_ONE_SESSION = 50;
 const MAX_PAGE_TURNS = 200;
 /** One reply can be 1 MiB, so a page is bounded by its text as well. */
 const MAX_PAGE_CHARS = 4 * 1024 * 1024;
+const STAT_CONCURRENCY = 16;
+const WHOLE_NUMBER_RE = /^\d{1,9}$/;
+
+function isSafeSessionId(id: string): boolean {
+  return (
+    id.length > 0 &&
+    id !== "." &&
+    id !== ".." &&
+    !id.includes("/") &&
+    !id.includes("\\") &&
+    !id.includes("\0")
+  );
+}
 
 export interface HistoryDeps {
   demo: boolean;
@@ -33,7 +46,7 @@ export interface HistoryRoutes {
 function numberParam(params: URLSearchParams, name: string, fallback: number, min: number, max: number): number | null {
   const raw = params.get(name);
   if (raw === null) return fallback;
-  if (!/^\d{1,9}$/.test(raw)) return null;
+  if (!WHOLE_NUMBER_RE.test(raw)) return null;
   const value = Number(raw);
   return value >= min && value <= max ? value : null;
 }
@@ -51,18 +64,38 @@ export function createHistoryRoutes(deps: HistoryDeps): HistoryRoutes {
     return saved?.turns ?? controllers.get(id)?.snapshot().history ?? null;
   }
 
+  async function sourceForId(id: string): Promise<SearchSource | null> {
+    const updatedAtMs = demo ? Date.parse(describeSession(id).last_activity_at) : await journals.updatedAt(id);
+    return updatedAtMs === null ? null : { id, updatedAtMs, read: async () => (await turnsOf(id)) ?? [] };
+  }
+
   async function sources(only: string | null): Promise<SearchSource[]> {
+    if (only !== null) {
+      if (!isSafeSessionId(only)) return [];
+      if (demo && !controllers.has(only)) return [];
+      const single = await sourceForId(only);
+      return single === null ? [] : [single];
+    }
     const ids = demo ? [...controllers.keys()] : (listSessionIds() ?? []);
     if (!demo) journals.retain(new Set(ids));
-    const found = await Promise.all(
-      ids
-        .filter((id) => only === null || id === only)
-        .map(async (id): Promise<SearchSource | null> => {
-          const updatedAtMs = demo ? Date.parse(describeSession(id).last_activity_at) : await journals.updatedAt(id);
-          return updatedAtMs === null ? null : { id, updatedAtMs, read: async () => (await turnsOf(id)) ?? [] };
-        }),
+    if (ids.length === 0) return [];
+    const slots = new Array<SearchSource | null>(ids.length).fill(null);
+    let nextIndex = 0;
+    const workerCount = Math.min(STAT_CONCURRENCY, ids.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < ids.length) {
+          const idx = nextIndex++;
+          slots[idx] = await sourceForId(ids[idx]!);
+        }
+      }),
     );
-    return found.filter((source) => source !== null);
+    const out: SearchSource[] = [];
+    for (let i = 0; i < slots.length; i += 1) {
+      const src = slots[i];
+      if (src !== null) out.push(src);
+    }
+    return out;
   }
 
   return {
@@ -111,10 +144,15 @@ export function createHistoryRoutes(deps: HistoryDeps): HistoryRoutes {
         if (chars > MAX_PAGE_CHARS && from < end) break;
         from -= 1;
       }
+      const pageTurns = new Array<{ prompt: string; reply: string }>(end - from);
+      for (let i = from; i < end; i += 1) {
+        const { prompt, reply } = turns[i]!;
+        pageTurns[i - from] = { prompt, reply };
+      }
       const body: HistoryPageResponse = {
         from,
         total: turns.length,
-        turns: turns.slice(from, end).map(({ prompt, reply }) => ({ prompt, reply })),
+        turns: pageTurns,
       };
       return jsonResponse(200, body);
     },

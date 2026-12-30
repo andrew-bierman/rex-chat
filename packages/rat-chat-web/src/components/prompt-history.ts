@@ -18,6 +18,12 @@ export function createPromptHistory(entries: readonly string[] = []): PromptHist
   };
 }
 
+function pushPromptEntry(out: string[], raw: string): void {
+  if (!raw || !raw.trim()) return;
+  if (out.length > 0 && out[out.length - 1] === raw) return;
+  out.push(raw);
+}
+
 /**
  * Merges new prompt strings into an existing list, skipping empty/whitespace-only
  * prompts and consecutive duplicates, bounded to `maxEntries` most recent items.
@@ -27,11 +33,13 @@ export function mergePromptEntries(
   incoming: readonly string[],
   maxEntries = MAX_PROMPT_HISTORY,
 ): string[] {
+  if (maxEntries <= 0) return [];
   const out: string[] = [];
-  for (const raw of [...existing, ...incoming]) {
-    if (!raw || !raw.trim()) continue;
-    if (out.length > 0 && out[out.length - 1] === raw) continue;
-    out.push(raw);
+  for (let i = 0; i < existing.length; i += 1) {
+    pushPromptEntry(out, existing[i]);
+  }
+  for (let i = 0; i < incoming.length; i += 1) {
+    pushPromptEntry(out, incoming[i]);
   }
   if (out.length > maxEntries) {
     return out.slice(out.length - maxEntries);
@@ -44,7 +52,26 @@ export function recordPromptEntry(
   prompt: string,
   maxEntries = MAX_PROMPT_HISTORY,
 ): PromptHistoryState {
-  const entries = mergePromptEntries(state.entries, [prompt], maxEntries);
+  if (maxEntries <= 0) {
+    return { entries: [], cursor: 0, draft: "" };
+  }
+  if (!prompt || !prompt.trim()) {
+    return resetPromptCursor(state);
+  }
+  const prev = state.entries;
+  if (prev.length > 0 && prev[prev.length - 1] === prompt) {
+    const entries =
+      prev.length > maxEntries ? prev.slice(prev.length - maxEntries) : prev;
+    return {
+      entries,
+      cursor: entries.length,
+      draft: "",
+    };
+  }
+  const entries =
+    prev.length >= maxEntries
+      ? [...prev.slice(prev.length - maxEntries + 1), prompt]
+      : [...prev, prompt];
   return {
     entries,
     cursor: entries.length,
@@ -127,9 +154,10 @@ export function canStepHistoryFromTextarea(
   if (selectionStart !== selectionEnd) return false;
   if (value.length === 0) return true;
   if (direction === "up") {
-    return !value.slice(0, selectionStart).includes("\n");
+    const firstNewline = value.indexOf("\n");
+    return firstNewline === -1 || firstNewline >= selectionStart;
   }
-  return !value.slice(selectionEnd).includes("\n");
+  return value.indexOf("\n", selectionEnd) === -1;
 }
 
 export function promptHistoryStorageKey(session?: string | null): string {
