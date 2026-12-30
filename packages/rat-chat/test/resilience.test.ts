@@ -293,8 +293,8 @@ describe("rat-service hardening", () => {
     const started = Date.now();
     const svc = await liveService(root);
     expect((await svc.refreshSessions()).map((s) => s.status)).toEqual(["Offline", "Offline", "Offline"]);
-    // Two scans, each bounded by one probe timeout rather than one per owner.
-    expect(Date.now() - started).toBeLessThan(4_500);
+    // Only the scan at startup waits, for one probe timeout rather than one per owner.
+    expect(Date.now() - started).toBeLessThan(2_800);
   }, 10_000);
 
   test("rotating the token takes effect on the running service", async () => {

@@ -14,7 +14,7 @@ export interface ResumeDeps {
   ownerStartTimeoutMs: number;
   controllers: ReadonlyMap<string, SessionController>;
   listSessionIds: () => string[] | null;
-  /** Finds the controller for a session, scanning for new owners when there is none yet. */
+  /** Finds the controller for a session, asking its owner when there is none yet. */
   resolveController: (id: string) => Promise<SessionController | null>;
   getHostLocation: () => SessionLocation;
 }
@@ -72,8 +72,8 @@ export function createSessionResumer(deps: ResumeDeps): (id: string) => Promise<
       const failure = await ensureOwner(id);
       if (failure) return failure;
     }
-    // The first lookup may join a scan that passed this session before its
-    // owner was up. A second one cannot.
+    // The first lookup may join a probe of the owner that has exited. A second
+    // one cannot.
     const ctrl = demo ? controllers.get(id) : ((await resolveController(id)) ?? (await resolveController(id)));
     if (!ctrl) {
       return demo
