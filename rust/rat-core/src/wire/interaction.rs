@@ -1,5 +1,6 @@
 use std::{
     collections::{HashSet, VecDeque},
+    io::{self, Write},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -15,7 +16,60 @@ use agent_client_protocol::{
     },
     Agent,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
+
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn checked_json_byte_len<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn json_byte_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    checked_json_byte_len(value).unwrap_or(0)
+}
+
+enum QueuedEvent {
+    AssistantText(String),
+    Json(Value),
+}
+
+impl QueuedEvent {
+    fn byte_len(&self) -> usize {
+        match self {
+            // `{"kind":"assistant_text","text":` (32 bytes) + json_string + `}` (1 byte)
+            Self::AssistantText(text) => 33 + json_byte_len(text.as_str()),
+            Self::Json(value) => json_byte_len(value),
+        }
+    }
+
+    fn write_json(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
+        match self {
+            Self::AssistantText(text) => {
+                out.extend_from_slice(br#"{"kind":"assistant_text","text":"#);
+                serde_json::to_writer(&mut *out, text.as_str())?;
+                out.push(b'}');
+                Ok(())
+            }
+            Self::Json(value) => serde_json::to_writer(out, value),
+        }
+    }
+}
 
 type PermissionResponder = Responder<RequestPermissionResponse>;
 const MAX_EVENTS: usize = 128;
@@ -41,7 +95,7 @@ struct Turn {
     stopping: bool,
     stop_reason: Option<StopReason>,
     error: Option<&'static str>,
-    events: VecDeque<(usize, Value)>,
+    events: VecDeque<(usize, QueuedEvent)>,
     event_bytes: usize,
     evicted: Evicted,
     cursor: usize,
@@ -66,22 +120,25 @@ struct Budget {
 #[derive(Default)]
 struct Evicted {
     text: String,
-    /// One `tool_call` event per call, with its latest title and status.
-    tools: Vec<Value>,
+    /// One `tool_call` event per call, with its cached serialized byte length and latest title/status.
+    tools: Vec<(usize, Value)>,
     tool_bytes: usize,
     /// Something was dropped that `events` cannot restore.
     lost: bool,
 }
 
 impl Evicted {
-    fn add(&mut self, event: Value) {
-        match event["kind"].as_str() {
-            Some("assistant_text") => {
-                self.text
-                    .push_str(event["text"].as_str().unwrap_or_default());
-            }
-            Some("tool_call" | "tool_call_update") => self.add_tool(event),
-            _ => self.lost = true,
+    fn add(&mut self, event: QueuedEvent) {
+        match event {
+            QueuedEvent::AssistantText(text) => self.text.push_str(&text),
+            QueuedEvent::Json(value) => match value["kind"].as_str() {
+                Some("assistant_text") => {
+                    self.text
+                        .push_str(value["text"].as_str().unwrap_or_default());
+                }
+                Some("tool_call" | "tool_call_update") => self.add_tool(value),
+                _ => self.lost = true,
+            },
         }
     }
 
@@ -89,33 +146,24 @@ impl Evicted {
         let known = self
             .tools
             .iter()
-            .position(|tool| tool["tool_call_id"] == event["tool_call_id"]);
+            .position(|(_, tool)| tool["tool_call_id"] == event["tool_call_id"]);
         if let Some(index) = known {
-            let previous = self.tools.remove(index);
-            self.tool_bytes -= previous.to_string().len();
+            let (previous_bytes, previous) = self.tools.remove(index);
+            self.tool_bytes -= previous_bytes;
             for field in ["title", "status"] {
                 if event[field].is_null() {
                     event[field] = previous[field].clone();
                 }
             }
         }
-        event["kind"] = json!("tool_call");
-        let bytes = event.to_string().len();
+        event["kind"] = Value::String("tool_call".to_owned());
+        let bytes = json_byte_len(&event);
         if self.tool_bytes + bytes > MAX_EVENT_BYTES {
             self.lost = true;
             return;
         }
         self.tool_bytes += bytes;
-        self.tools.push(event);
-    }
-
-    /// Events that stand in for everything evicted so far.
-    fn events(&self) -> Vec<Value> {
-        let mut events = self.tools.clone();
-        if !self.text.is_empty() {
-            events.push(json!({"kind":"assistant_text", "text":self.text}));
-        }
-        events
+        self.tools.push((bytes, event));
     }
 }
 
@@ -198,7 +246,7 @@ impl Interaction {
         let mut option_ids = HashSet::new();
         if turn.permissions.len() >= 8
             || request.options.is_empty()
-            || serde_json::to_vec(&request)?.len() > MAX_EVENT_BYTES
+            || checked_json_byte_len(&request)? > MAX_EVENT_BYTES
             || request.options.iter().any(|option| {
                 option.option_id.0.is_empty() || !option_ids.insert(&option.option_id)
             })
@@ -215,11 +263,17 @@ impl Interaction {
         Ok(())
     }
 
-    pub fn snapshot(&self, turn_id: Option<&str>, cursor: usize) -> Result<Value, &'static str> {
+    /// Serializes `{"result":{"turn":...}}` in a single pre-sized pass without
+    /// cloning queued events or intermediate JSON DOM maps.
+    pub fn snapshot_json(
+        &self,
+        turn_id: Option<&str>,
+        cursor: usize,
+    ) -> Result<Vec<u8>, &'static str> {
         let mut state = self.0.lock().unwrap();
         let Some(turn) = &mut state.turn else {
             return if turn_id.is_none() && cursor == 0 {
-                Ok(json!({"turn":null}))
+                Ok(br#"{"result":{"turn":null}}"#.to_vec())
             } else {
                 Err("Unknown live turn")
             };
@@ -234,29 +288,101 @@ impl Interaction {
         let base = turn.cursor - turn.events.len();
         // A client behind the queue starts over from what the evicted events add up to.
         let behind = cursor < base;
-        let restart = if behind {
-            turn.evicted.events()
-        } else {
-            Vec::new()
-        };
-        let queued = turn.events.iter().map(|(_, event)| event);
-        let events: Vec<_> = restart
-            .iter()
-            .chain(queued.skip(cursor.saturating_sub(base)))
-            .collect();
+        let skip = cursor.saturating_sub(base);
         // One that holds nothing yet has missed nothing, unless content was lost.
         let dropped = behind && (cursor > 0 || turn.evicted.lost);
-        let permissions: Vec<_> = turn.permissions.iter().map(|permission| {
-            let request = &permission.request;
-            json!({
-                "permission_id":permission.id, "tool_call":request.tool_call, "options":request.options,
-            })
-        }).collect();
-        Ok(json!({"turn":{
-            "id":turn.id, "active":turn.connection.is_some(), "stopping":turn.stopping,
-            "stop_reason":turn.stop_reason, "error":turn.error,
-            "cursor":turn.cursor, "dropped":dropped, "events":events, "permissions":permissions,
-        }}))
+
+        let queued_bytes: usize = turn
+            .events
+            .iter()
+            .skip(skip)
+            .map(|(size, _)| *size + 1)
+            .sum();
+        let evicted_bytes = if behind {
+            turn.evicted.tool_bytes
+                + if turn.evicted.text.is_empty() {
+                    0
+                } else {
+                    turn.evicted.text.len() + 48
+                }
+        } else {
+            0
+        };
+        let mut out =
+            Vec::with_capacity(256 + evicted_bytes + queued_bytes + turn.permissions.len() * 256);
+        out.extend_from_slice(br#"{"result":{"turn":{"id":"#);
+        serde_json::to_writer(&mut out, &turn.id).map_err(|_| "Could not serialize live turn")?;
+        out.extend_from_slice(if turn.connection.is_some() {
+            br#","active":true,"stopping":"#
+        } else {
+            br#","active":false,"stopping":"#
+        });
+        out.extend_from_slice(if turn.stopping { b"true" } else { b"false" });
+        out.extend_from_slice(br#","stop_reason":"#);
+        serde_json::to_writer(&mut out, &turn.stop_reason)
+            .map_err(|_| "Could not serialize live turn")?;
+        out.extend_from_slice(br#","error":"#);
+        serde_json::to_writer(&mut out, &turn.error)
+            .map_err(|_| "Could not serialize live turn")?;
+        let _ = write!(
+            out,
+            r#","cursor":{},"dropped":{},"events":["#,
+            turn.cursor, dropped
+        );
+
+        let mut first_event = true;
+        if behind {
+            for (_, tool) in &turn.evicted.tools {
+                if !first_event {
+                    out.push(b',');
+                }
+                first_event = false;
+                serde_json::to_writer(&mut out, tool)
+                    .map_err(|_| "Could not serialize live turn")?;
+            }
+            if !turn.evicted.text.is_empty() {
+                if !first_event {
+                    out.push(b',');
+                }
+                first_event = false;
+                out.extend_from_slice(br#"{"kind":"assistant_text","text":"#);
+                serde_json::to_writer(&mut out, turn.evicted.text.as_str())
+                    .map_err(|_| "Could not serialize live turn")?;
+                out.push(b'}');
+            }
+        }
+        for (_, event) in turn.events.iter().skip(skip) {
+            if !first_event {
+                out.push(b',');
+            }
+            first_event = false;
+            event
+                .write_json(&mut out)
+                .map_err(|_| "Could not serialize live turn")?;
+        }
+
+        out.extend_from_slice(br#"],"permissions":["#);
+        for (idx, permission) in turn.permissions.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            let _ = write!(out, r#"{{"permission_id":{},"tool_call":"#, permission.id);
+            serde_json::to_writer(&mut out, &permission.request.tool_call)
+                .map_err(|_| "Could not serialize live turn")?;
+            out.extend_from_slice(br#","options":"#);
+            serde_json::to_writer(&mut out, &permission.request.options)
+                .map_err(|_| "Could not serialize live turn")?;
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"]}}}");
+        Ok(out)
+    }
+
+    pub fn snapshot(&self, turn_id: Option<&str>, cursor: usize) -> Result<Value, &'static str> {
+        let raw = self.snapshot_json(turn_id, cursor)?;
+        let mut envelope: Value =
+            serde_json::from_slice(&raw).map_err(|_| "Could not serialize live turn")?;
+        Ok(envelope["result"].take())
     }
 
     /// Whether the agent is working on a turn now.
@@ -391,12 +517,12 @@ impl Turn {
             stopping: false,
             stop_reason: None,
             error: None,
-            events: VecDeque::new(),
+            events: VecDeque::with_capacity(32),
             event_bytes: 0,
             evicted: Evicted::default(),
             cursor: 0,
-            reply: String::new(),
-            blocks: Vec::new(),
+            reply: String::with_capacity(1024),
+            blocks: Vec::with_capacity(32),
             rich_budget: Budget::default(),
             text_budget: Budget::default(),
             permissions: Vec::new(),
@@ -444,13 +570,13 @@ impl Turn {
                 last["source"] == block["source"] && plain_text(last).is_some()
             });
         let mut bytes = if extends {
-            block["content"]["text"].to_string().len()
+            json_byte_len(&block["content"]["text"])
         } else {
-            block.to_string().len()
+            json_byte_len(&block)
         };
         if !assistant_text && bytes > MAX_RICH_EVENT {
             block = json!({"source":block["source"], "notice":"Content exceeds Rat’s per-block display limit."});
-            bytes = block.to_string().len();
+            bytes = json_byte_len(&block);
         }
         // Text that cannot extend a block, such as an answer resuming after a tool
         // call, still gets its own; the byte limit bounds those.
@@ -461,7 +587,7 @@ impl Turn {
             if assistant_text {
                 const NOTICE: &str = "\n\n[Additional answer text exceeds Rat’s turn limit.]";
                 self.reply.push_str(NOTICE);
-                self.event(json!({"kind":"assistant_text", "text":NOTICE}));
+                self.push_event(QueuedEvent::AssistantText(NOTICE.to_owned()));
                 self.blocks
                     .push(json!({"source":"assistant","content":{"type":"text","text":NOTICE}}));
             } else {
@@ -475,9 +601,13 @@ impl Turn {
         budget.blocks += 1;
         if assistant_text {
             if let Some(text) = block["content"]["text"].as_str() {
-                self.reply.push_str(&text.replace('\0', "�"));
+                if text.as_bytes().contains(&0) {
+                    self.reply.push_str(&text.replace('\0', "\u{fffd}"));
+                } else {
+                    self.reply.push_str(text);
+                }
                 // Keep the legacy text event shape during an owner upgrade.
-                self.event(json!({"kind":"assistant_text", "text":text}));
+                self.push_event(QueuedEvent::AssistantText(text.to_owned()));
             }
         } else {
             self.event(json!({"kind":"rich_content", "block":block}));
@@ -497,7 +627,11 @@ impl Turn {
     }
 
     fn event(&mut self, event: Value) {
-        let bytes = event.to_string().len();
+        self.push_event(QueuedEvent::Json(event));
+    }
+
+    fn push_event(&mut self, event: QueuedEvent) {
+        let bytes = event.byte_len();
         self.cursor += 1;
         if bytes > MAX_RICH_EVENT + MAX_EVENT_BYTES {
             for (_, event) in self.events.drain(..) {
@@ -696,6 +830,65 @@ mod tests {
         assert_eq!(
             interaction.snapshot(Some("t1"), 99),
             Err("Cursor beyond the live turn")
+        );
+    }
+
+    #[test]
+    fn json_byte_len_and_queued_event_byte_len_match_serialized_output() {
+        for sample in [
+            json!(null),
+            json!(true),
+            json!(123456),
+            json!("plain ascii"),
+            json!("quotes \" and \\ slash \n\t\r and unicode 日本語 🚀"),
+            json!({"kind": "tool_call", "tool_call_id": "t1", "title": "Read", "status": "running"}),
+            json!([1, 2, {"nested": ["a", "b\u{0000}c"]}]),
+        ] {
+            assert_eq!(json_byte_len(&sample), sample.to_string().len());
+        }
+
+        for text in [
+            "",
+            "hello world",
+            "line1\n\"quoted\"\\path\t🚀",
+            "x".repeat(2048).as_str(),
+        ] {
+            let queued = QueuedEvent::AssistantText(text.to_owned());
+            let mut buf = Vec::new();
+            queued.write_json(&mut buf).unwrap();
+            assert_eq!(queued.byte_len(), buf.len());
+            let parsed: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(parsed, json!({"kind": "assistant_text", "text": text}));
+        }
+    }
+
+    #[test]
+    fn snapshot_json_preserves_nul_sanitization_and_evicted_tool_accounting() {
+        let interaction = Interaction::default();
+        let mut turn = Turn::new("t-nul".into(), "session".into());
+        turn.message("before\0after".into(), "assistant");
+        turn.message("clean".into(), "assistant");
+        assert_eq!(turn.reply, "before\u{fffd}afterclean");
+
+        // Exercise tool eviction update path with cached byte accounting.
+        turn.event(
+            json!({"kind":"tool_call", "tool_call_id":"k1", "title":"Init", "status":"pending"}),
+        );
+        turn.event(json!({"kind":"tool_call_update", "tool_call_id":"k1", "title":null, "status":"running"}));
+        turn.event(json!({"kind":"tool_call_update", "tool_call_id":"k1", "title":"Done", "status":"completed"}));
+        for idx in 0..MAX_EVENTS + 4 {
+            turn.message(format!("chunk-{idx} ").into(), "assistant");
+        }
+        interaction.0.lock().unwrap().turn = Some(turn);
+
+        let raw = interaction.snapshot_json(None, 0).unwrap();
+        let envelope: Value = serde_json::from_slice(&raw).unwrap();
+        let snap = interaction.snapshot(None, 0).unwrap();
+        assert_eq!(envelope["result"], snap);
+        let events = snap["turn"]["events"].as_array().unwrap();
+        assert_eq!(
+            events[0],
+            json!({"kind":"tool_call", "tool_call_id":"k1", "title":"Done", "status":"completed"})
         );
     }
 }

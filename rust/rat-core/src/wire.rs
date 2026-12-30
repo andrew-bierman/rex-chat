@@ -142,7 +142,8 @@ impl StdioAcp {
         {
             return Err(Failure::InvalidAttachment("Invalid ACP prompt"));
         }
-        let mut blocks = Vec::new();
+        let mut blocks =
+            Vec::with_capacity(attachments.len() + usize::from(!text.trim().is_empty()));
         if !text.trim().is_empty() {
             blocks.push(text.into());
         }
