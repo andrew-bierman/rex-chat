@@ -37,6 +37,12 @@ const LiveToolItem = memo(function LiveToolItem({
   tool: LiveTurnData["tools"][number];
 }) {
   const [open, setOpen] = useGlobalToolExpand(true);
+  const formattedOutput = useMemo(() => {
+    if (tool.rawOutput === undefined) return undefined;
+    return typeof tool.rawOutput === "string"
+      ? tool.rawOutput
+      : JSON.stringify(tool.rawOutput, null, 2);
+  }, [tool.rawOutput]);
   return (
     <Tool
       className="rat-glass-surface group rounded-lg overflow-hidden"
@@ -49,7 +55,7 @@ const LiveToolItem = memo(function LiveToolItem({
         type="tool-invocation"
       />
       {(tool.rawInput !== undefined ||
-        tool.rawOutput !== undefined ||
+        formattedOutput !== undefined ||
         (tool.content && tool.content.length > 0)) && (
         <AiToolContent>
           {tool.rawInput !== undefined && (
@@ -61,15 +67,8 @@ const LiveToolItem = memo(function LiveToolItem({
               tool={tc}
             />
           ))}
-          {tool.rawOutput !== undefined && (
-            <ToolOutput
-              errorText={undefined}
-              output={
-                typeof tool.rawOutput === "string"
-                  ? tool.rawOutput
-                  : JSON.stringify(tool.rawOutput, null, 2)
-              }
-            />
+          {formattedOutput !== undefined && (
+            <ToolOutput errorText={undefined} output={formattedOutput} />
           )}
         </AiToolContent>
       )}
@@ -77,10 +76,13 @@ const LiveToolItem = memo(function LiveToolItem({
   );
 });
 
-export const LiveTurnView = memo(function LiveTurnView({
-  liveTurn,
-  startedAt = null,
-}: LiveTurnViewProps) {
+const LiveTurnStatusStrip = memo(function LiveTurnStatusStrip({
+  startedAt,
+  outputTokens,
+}: {
+  startedAt: number | null;
+  outputTokens: number;
+}) {
   const [elapsedMs, setElapsedMs] = useState<number>(() =>
     startedAt !== null ? Math.max(0, Date.now() - startedAt) : 0,
   );
@@ -90,64 +92,112 @@ export const LiveTurnView = memo(function LiveTurnView({
       setElapsedMs(0);
       return;
     }
-    const tick = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      setElapsedMs(Math.max(0, Date.now() - startedAt));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const scheduleNext = (currentElapsed: number) => {
+      if (cancelled) return;
+      // Under 10s `formatDuration` shows 0.1s precision; at >=10s both duration
+      // and token rate change at 1s granularity.
+      const delay = currentElapsed < 10_000 ? 250 : 1_000;
+      timer = setTimeout(tick, delay);
     };
+
+    const tick = () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        scheduleNext(10_000);
+        return;
+      }
+      const nextElapsed = Math.max(0, Date.now() - startedAt);
+      setElapsedMs(nextElapsed);
+      scheduleNext(nextElapsed);
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        if (timer !== null) clearTimeout(timer);
+        tick();
+      }
+    };
+
     tick();
-    const timer = setInterval(tick, 250);
-    return () => clearInterval(timer);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+    };
   }, [startedAt]);
 
-  const liveUsage = useMemo(() => summarizeLiveTurnUsage(liveTurn), [liveTurn]);
   const tokenRate =
-    startedAt !== null ? formatTokenRate(liveUsage.outputTokens, elapsedMs) : null;
+    startedAt !== null ? formatTokenRate(outputTokens, elapsedMs) : null;
+
+  return (
+    <div
+      aria-live="off"
+      className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground"
+    >
+      <span className="inline-flex items-center gap-1 font-medium text-foreground/80">
+        <span className="inline-block size-1.5 rounded-full bg-emerald-500 animate-pulse" />
+        Live
+      </span>
+      {startedAt !== null && (
+        <Badge
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+          variant="outline"
+        >
+          <ClockIcon className="size-2.5 shrink-0" />
+          {formatDuration(elapsedMs)}
+        </Badge>
+      )}
+      {outputTokens > 0 && (
+        <Badge
+          className="rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+          variant="outline"
+        >
+          {formatTokenCount(outputTokens)}
+        </Badge>
+      )}
+      {tokenRate && (
+        <Badge
+          className="hidden sm:inline-flex rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+          variant="secondary"
+        >
+          {tokenRate}
+        </Badge>
+      )}
+    </div>
+  );
+});
+
+export const LiveTurnView = memo(function LiveTurnView({
+  liveTurn,
+  startedAt = null,
+}: LiveTurnViewProps) {
+  const liveUsage = useMemo(() => summarizeLiveTurnUsage(liveTurn), [liveTurn]);
+  const joinedThoughts = useMemo(
+    () => (liveTurn.thoughts.length > 0 ? liveTurn.thoughts.join("\n\n") : ""),
+    [liveTurn.thoughts],
+  );
 
   return (
     <Message from="assistant">
       {(startedAt !== null || liveUsage.outputTokens > 0) && (
-        <div
-          aria-live="off"
-          className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground"
-        >
-          <span className="inline-flex items-center gap-1 font-medium text-foreground/80">
-            <span className="inline-block size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            Live
-          </span>
-          {startedAt !== null && (
-            <Badge
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
-              variant="outline"
-            >
-              <ClockIcon className="size-2.5 shrink-0" />
-              {formatDuration(elapsedMs)}
-            </Badge>
-          )}
-          {liveUsage.outputTokens > 0 && (
-            <Badge
-              className="rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
-              variant="outline"
-            >
-              {formatTokenCount(liveUsage.outputTokens)}
-            </Badge>
-          )}
-          {tokenRate && (
-            <Badge
-              className="hidden sm:inline-flex rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
-              variant="secondary"
-            >
-              {tokenRate}
-            </Badge>
-          )}
-        </div>
+        <LiveTurnStatusStrip
+          outputTokens={liveUsage.outputTokens}
+          startedAt={startedAt}
+        />
       )}
       <MessageContent className="w-full min-w-0 space-y-2.5 break-words [overflow-wrap:anywhere]">
-        {liveTurn.thoughts.length > 0 && (
+        {joinedThoughts && (
           <Reasoning defaultOpen isStreaming>
             <ReasoningTrigger />
-            <ReasoningContent>
-              {liveTurn.thoughts.join("\n\n")}
-            </ReasoningContent>
+            <ReasoningContent>{joinedThoughts}</ReasoningContent>
           </Reasoning>
         )}
 
