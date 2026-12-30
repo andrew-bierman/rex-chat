@@ -985,6 +985,7 @@ dependencies = [
  "base64",
  "futures",
  "image",
+ "libc",
  "serde",
  "serde_json",
 ]
