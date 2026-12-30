@@ -130,6 +130,8 @@ describe("searching turns", () => {
     ["文字", "日本語の文字列です"],
     ["ΣΊΣΥΦΟΣ", "ο Σίσυφος σπρώχνει"],
     ["loop added", "added a retry loop"],
+    ["kelvin", "273 Kelvin"],
+    ["class", "claſsic long-s"],
   ])("%s matches %s", async (query, reply) => {
     const { matches, hits } = await find(query, [["question", reply]]);
     expect(matches).toBe(1);
@@ -148,6 +150,8 @@ describe("searching turns", () => {
     const { matches, hits } = await searchTurns(turns, parseSearchQuery("needle"), 2);
     expect(matches).toBe(5);
     expect(hits.map((h) => h.turn)).toEqual([4, 3]);
+    expect(parseSearchQuery("needle")[0].asciiLower).toBe("needle");
+    expect(parseSearchQuery("sessions.ts")[0].asciiLower).toBeUndefined();
   });
 
   test("snippets are one clean line whose highlights point at the match", () => {

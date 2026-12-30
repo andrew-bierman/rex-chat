@@ -2,6 +2,8 @@
 //! JSON value terminated by a write shutdown, with one JSON reply before EOF.
 
 use std::{
+    borrow::Cow,
+    collections::VecDeque,
     env,
     error::Error,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -11,6 +13,7 @@ use std::{
         fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     sync::{
@@ -31,6 +34,7 @@ use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_REQUEST: usize = MAX_RICH_REQUEST;
+const MAX_CLIENTS: usize = 16;
 const REPLAY_PAGE_BYTES: usize = 12 * 1024 * 1024;
 /// Clients that ask for plain text cap a reply at 8 MiB. One turn is at most
 /// about 1 MiB of text, so a page stays under that cap even after JSON escaping.
@@ -504,6 +508,7 @@ fn serve(directory: &Path, mode: ServeMode) -> Result<()> {
         interaction,
     });
     let clients = Arc::new(AtomicUsize::new(0));
+    let pool = ClientPool::new(owner);
     for connection in listener.incoming() {
         let Ok(mut stream) = connection else {
             // Usually no free file descriptor. That passes; ending the owner
@@ -511,35 +516,132 @@ fn serve(directory: &Path, mode: ServeMode) -> Result<()> {
             thread::sleep(Duration::from_millis(50));
             continue;
         };
-        if clients.load(Ordering::Relaxed) >= 16 {
+        if clients.load(Ordering::Acquire) >= MAX_CLIENTS {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
             let _ = serde_json::to_writer(&stream, &json!({"error":"Too many Rat clients"}));
             linger(&mut stream);
             continue;
         }
         let permit = ClientPermit::new(&clients);
-        let owner = owner.clone();
-        // A closed presenter or malformed request must not stop the worker.
-        let _ = thread::Builder::new().spawn(move || {
-            let _permit = permit;
-            let _ = respond(stream, &owner);
-        });
+        pool.dispatch(stream, permit);
     }
     Ok(())
+}
+
+struct PoolQueue {
+    jobs: VecDeque<(UnixStream, ClientPermit)>,
+    idle_workers: usize,
+    total_workers: usize,
+    closed: bool,
+}
+
+/// Reuses up to `MAX_CLIENTS` persistent RPC worker threads so high-frequency
+/// `Events`/`Replay`/`Discover` polls avoid per-request OS thread creation.
+struct ClientPool {
+    owner: Arc<Owner>,
+    state: Arc<(Mutex<PoolQueue>, Condvar)>,
+}
+
+impl ClientPool {
+    fn new(owner: Arc<Owner>) -> Self {
+        Self {
+            owner,
+            state: Arc::new((
+                Mutex::new(PoolQueue {
+                    jobs: VecDeque::with_capacity(MAX_CLIENTS),
+                    idle_workers: 0,
+                    total_workers: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn dispatch(&self, stream: UnixStream, permit: ClientPermit) {
+        let should_spawn = {
+            let mut queue = self.state.0.lock().unwrap();
+            queue.jobs.push_back((stream, permit));
+            if queue.idle_workers >= queue.jobs.len() {
+                self.state.1.notify_one();
+                false
+            } else if queue.total_workers < MAX_CLIENTS {
+                queue.total_workers += 1;
+                true
+            } else {
+                self.state.1.notify_one();
+                false
+            }
+        };
+        if should_spawn {
+            let owner = self.owner.clone();
+            let state = self.state.clone();
+            if thread::Builder::new()
+                .name("rat-owner-rpc".into())
+                .spawn(move || rpc_worker_loop(owner, state))
+                .is_err()
+            {
+                let mut queue = self.state.0.lock().unwrap();
+                queue.total_workers -= 1;
+                if queue.total_workers == 0 {
+                    queue.jobs.clear();
+                } else {
+                    self.state.1.notify_one();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ClientPool {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.state.0.lock().unwrap();
+            queue.closed = true;
+        }
+        self.state.1.notify_all();
+    }
+}
+
+fn rpc_worker_loop(owner: Arc<Owner>, state: Arc<(Mutex<PoolQueue>, Condvar)>) {
+    loop {
+        let job = {
+            let mut queue = state.0.lock().unwrap();
+            loop {
+                if let Some(job) = queue.jobs.pop_front() {
+                    break Some(job);
+                }
+                if queue.closed {
+                    queue.total_workers -= 1;
+                    break None;
+                }
+                queue.idle_workers += 1;
+                queue = state.1.wait(queue).unwrap();
+                queue.idle_workers -= 1;
+            }
+        };
+        let Some((stream, _permit)) = job else {
+            return;
+        };
+        // A closed presenter or malformed request must not stop the worker.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = respond(stream, &owner);
+        }));
+    }
 }
 
 struct ClientPermit(Arc<AtomicUsize>);
 
 impl ClientPermit {
     fn new(clients: &Arc<AtomicUsize>) -> Self {
-        clients.fetch_add(1, Ordering::Relaxed);
+        clients.fetch_add(1, Ordering::AcqRel);
         Self(clients.clone())
     }
 }
 
 impl Drop for ClientPermit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -657,13 +759,24 @@ fn read_request(stream: &mut UnixStream) -> Result<Request> {
     }
 }
 
+#[derive(Deserialize)]
+struct RequestOp<'a> {
+    #[serde(borrow)]
+    op: Cow<'a, str>,
+}
+
+/// Inspects `"op"` without materializing a `serde_json::Value` DOM for large
+/// attachment payloads (other fields skip via `serde::de::IgnoredAny`).
+fn is_submit_request(request: &[u8]) -> bool {
+    serde_json::from_slice::<RequestOp<'_>>(request).is_ok_and(|req| req.op == "submit")
+}
+
 fn call(directory: &Path, request: &[u8]) -> Result<Value> {
     private_directory(directory, false)?;
     let mut stream = UnixStream::connect(directory.join("sock"))?;
     // A submit is silent until its turn ends, however long that takes. The
     // read still returns if the owner exits, because its socket closes.
-    let submit =
-        serde_json::from_slice::<Value>(request).is_ok_and(|value| value["op"] == "submit");
+    let submit = is_submit_request(request);
     stream.set_read_timeout((!submit).then_some(Duration::from_secs(125)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(request)?;
@@ -1000,5 +1113,19 @@ mod tests {
         write_error(&mut err_buf, "boom \"quoted\"").unwrap();
         let parsed_err: Value = serde_json::from_slice(&err_buf).unwrap();
         assert_eq!(parsed_err, json!({"error": "boom \"quoted\""}));
+    }
+
+    #[test]
+    fn is_submit_request_detects_submit_without_dom_materialization() {
+        assert!(is_submit_request(
+            br#"{"op":"submit","text":"hi","attachments":[{"type":"image","data":"AAAA"}]}"#
+        ));
+        assert!(is_submit_request(
+            br#"{"attachments":[],"text":"order independent","op":"sub\u006dit"}"#
+        ));
+        assert!(!is_submit_request(br#"{"op":"events","cursor":0}"#));
+        assert!(!is_submit_request(br#"{"op":"discover"}"#));
+        assert!(!is_submit_request(br#"{"op":"submit"#));
+        assert!(!is_submit_request(br#"not json"#));
     }
 }

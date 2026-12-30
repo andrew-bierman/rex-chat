@@ -228,7 +228,9 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         ownerStartTimeoutMs,
         spawnOwner: options.spawnOwner,
       });
-      await ctrl.init();
+      // A new owner on a busy host can take longer to answer than an ordinary
+      // request is given, so its first answer gets the whole start timeout.
+      await ctrl.init({ timeoutMs: ownerStartTimeoutMs });
       controllers.set(id, ctrl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

@@ -40,10 +40,13 @@ impl Attachment {
                 if path.rsplit('/').next() != Some(name.as_str()) || size > 16 * 1024 * 1024 {
                     return Err(INVALID);
                 }
-                let mime = match extension(&name).to_ascii_lowercase().as_str() {
-                    "pdf" => "application/pdf",
-                    ext if is_text(ext) => "text/plain",
-                    _ => return Err(INVALID),
+                let ext = extension(&name);
+                let mime = if ext.eq_ignore_ascii_case("pdf") {
+                    "application/pdf"
+                } else if is_text(ext) {
+                    "text/plain"
+                } else {
+                    return Err(INVALID);
                 };
                 Ok(ContentBlock::ResourceLink(
                     ResourceLink::new(name, uri)
@@ -60,9 +63,7 @@ impl Attachment {
                 let path = local_path(&uri).ok_or(INVALID)?;
                 if !is_text(extension(&path))
                     || text.len() > MAX_CONTEXT
-                    || text
-                        .chars()
-                        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                    || has_disallowed_control(&text)
                 {
                     return Err(INVALID);
                 }
@@ -116,16 +117,71 @@ fn extension(name: &str) -> &str {
 }
 
 fn is_text(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "txt" | "md" | "csv" | "json" | "log"
-    )
+    ["txt", "md", "csv", "json", "log"]
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Matches `text.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))`
+/// via raw UTF-8 byte scanning without decoding every Unicode scalar value.
+/// Unicode control characters are strictly `U+0000..=U+001F`, `U+007F`, and
+/// `U+0080..=U+009F` (UTF-8 `0xC2 0x80..=0x9F`).
+fn has_disallowed_control(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        if (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | b'\r')) || byte == 0x7f {
+            return true;
+        }
+        if byte == 0xc2 && idx + 1 < bytes.len() && (0x80..=0x9f).contains(&bytes[idx + 1]) {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+#[inline]
+fn is_unencoded_uri_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'/' | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+fn valid_relative_segments(path: &str) -> bool {
+    !path
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 fn local_path(uri: &str) -> Option<String> {
     let encoded = uri.strip_prefix("file://")?.strip_prefix('/')?;
     if encoded.is_empty() || encoded.len() > 4096 {
         return None;
+    }
+    if !encoded.as_bytes().contains(&b'%') {
+        return (encoded.bytes().all(is_unencoded_uri_path_byte)
+            && valid_relative_segments(encoded))
+        .then(|| encoded.to_owned());
     }
     let mut bytes = encoded.bytes();
     let mut decoded = Vec::with_capacity(encoded.len());
@@ -140,19 +196,13 @@ fn local_path(uri: &str) -> Option<String> {
                 }
                 value
             }
-            b'/' | b'-' | b'.' | b'_' | b'~' | b':' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'('
-            | b')' | b'*' | b'+' | b',' | b';' | b'=' => byte,
-            value if value.is_ascii_alphanumeric() => value,
+            byte if is_unencoded_uri_path_byte(byte) => byte,
             _ => return None,
         };
         decoded.push(decoded_byte);
     }
     let path = String::from_utf8(decoded).ok()?;
-    if path.chars().any(|c| c.is_control() || c == '\\')
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
+    if path.chars().any(|c| c.is_control() || c == '\\') || !valid_relative_segments(&path) {
         return None;
     }
     Some(path)
@@ -286,5 +336,45 @@ mod tests {
             mime_type: "image/png".into(),
         };
         assert!(img_ok.into_block(&all).is_ok());
+
+        // Case-insensitive extensions & Unicode C1 control parity.
+        let upper_pdf = Attachment::ResourceLink {
+            uri: "file:///workspace/SPEC.PDF".into(),
+            name: "SPEC.PDF".into(),
+            size: 128,
+        };
+        assert!(upper_pdf.into_block(&none).is_ok());
+
+        let upper_json = Attachment::Resource {
+            uri: "file:///workspace/DATA.JSON".into(),
+            text: "{\"ok\":true}\n".into(),
+        };
+        assert!(upper_json.into_block(&all).is_ok());
+
+        let c1_ctrl = Attachment::Resource {
+            uri: "file:///workspace/notes.txt".into(),
+            text: "bad\u{0085}nel".into(),
+        };
+        assert!(matches!(
+            c1_ctrl.into_block(&all),
+            Err(Failure::InvalidAttachment(_))
+        ));
+    }
+
+    #[test]
+    fn has_disallowed_control_matches_char_is_control_for_all_bmp_and_astral_scalars() {
+        for cp in 0u32..=0x2000 {
+            if let Some(ch) = char::from_u32(cp) {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                let expected = ch.is_control() && !matches!(ch, '\t' | '\n' | '\r');
+                assert_eq!(
+                    has_disallowed_control(s),
+                    expected,
+                    "mismatch at U+{cp:04X}"
+                );
+            }
+        }
+        assert!(!has_disallowed_control("日本語 🚀 café — naïve"));
     }
 }

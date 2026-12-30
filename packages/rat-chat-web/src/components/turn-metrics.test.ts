@@ -19,6 +19,8 @@ describe("turn-metrics", () => {
     expect(estimateTokenCount("hello world")).toBeGreaterThanOrEqual(2);
     expect(estimateTokenCount("const answer = computeLineDiff(oldText, newText);")).toBeGreaterThan(8);
     expect(estimateTokenCount("日本語テスト")).toBe(6);
+    expect(estimateTokenCount("🚀🔥")).toBe(4);
+    expect(estimateTokenCount("café — résumé")).toBeGreaterThan(2);
   });
 
   test("formatTokenCount formats compact human-readable token counts", () => {
@@ -93,6 +95,19 @@ describe("turn-metrics", () => {
     );
     expect(usage.codeBlocks).toBe(1);
     expect(usage.durationMs).toBe(2750);
+
+    // Cached base usage stays consistent across varying duration lookups and invalidates on mutation.
+    const retimed = summarizeTurnUsage(turn, 4100);
+    expect(retimed.totalTokens).toBe(usage.totalTokens);
+    expect(retimed.durationMs).toBe(4100);
+
+    const mutable: CompletedTurn = { prompt: "short", reply: "ok" };
+    const initial = summarizeTurnUsage(mutable);
+    mutable.reply =
+      "a much longer assistant response with several extra words and\n```ts\nconst n = 1;\n```";
+    const updated = summarizeTurnUsage(mutable);
+    expect(updated.replyTokens).toBeGreaterThan(initial.replyTokens);
+    expect(updated.codeBlocks).toBe(1);
   });
 
   test("summarizeLiveTurnUsage and summarizeSessionUsage aggregate cleanly", () => {

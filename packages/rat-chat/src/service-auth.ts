@@ -79,18 +79,25 @@ function readServiceConfig(resolved: string): ServiceConfig | null {
 
 /** Returns the live token, re-reading the config whenever the file is replaced. */
 export function watchServiceToken(configPath: string, initialToken: string): () => string {
-  const stamp = (): string => {
-    const stat = fs.statSync(configPath);
-    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
-  };
   let token = initialToken;
-  let seen = "";
+  let hasSeen = false;
+  let seenIno = -1;
+  let seenMtimeMs = -1;
+  let seenSize = -1;
   return () => {
     try {
-      const next = stamp();
-      if (next !== seen) {
+      const stat = fs.statSync(configPath);
+      if (
+        !hasSeen ||
+        stat.ino !== seenIno ||
+        stat.mtimeMs !== seenMtimeMs ||
+        stat.size !== seenSize
+      ) {
         token = readServiceConfig(configPath)?.token ?? token;
-        seen = next;
+        hasSeen = true;
+        seenIno = stat.ino;
+        seenMtimeMs = stat.mtimeMs;
+        seenSize = stat.size;
       }
     } catch {
       // Missing or damaged config: keep the last token that worked.
@@ -127,10 +134,26 @@ export function rotateServiceToken(configPath = defaultServiceConfigPath()): Ser
 }
 
 export function timingSafeEqualStr(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const lenA = Buffer.byteLength(a, "utf8");
+  const lenB = Buffer.byteLength(b, "utf8");
+  if (lenA !== lenB) return false;
+  if (lenA === 0) return true;
+  return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+function isAsciiSpace(code: number): boolean {
+  return code === 32 || code === 9 || (code >= 10 && code <= 13);
+}
+
+function hasBearerPrefix(header: string): boolean {
+  return (
+    (header.charCodeAt(0) | 32) === 98 && // 'b'
+    (header.charCodeAt(1) | 32) === 101 && // 'e'
+    (header.charCodeAt(2) | 32) === 97 && // 'a'
+    (header.charCodeAt(3) | 32) === 114 && // 'r'
+    (header.charCodeAt(4) | 32) === 101 && // 'e'
+    (header.charCodeAt(5) | 32) === 114 // 'r'
+  );
 }
 
 export function authorizeBearer(
@@ -141,11 +164,28 @@ export function authorizeBearer(
   if (!authHeader) {
     return { ok: false, status: 401, error: "Missing Authorization header." };
   }
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match || !match[1]) {
+  const len = authHeader.length;
+  if (len < 8 || !hasBearerPrefix(authHeader) || !isAsciiSpace(authHeader.charCodeAt(6))) {
     return { ok: false, status: 401, error: "Expected Authorization: Bearer <token>." };
   }
-  const provided = match[1].trim();
+  let start = 7;
+  while (start < len && isAsciiSpace(authHeader.charCodeAt(start))) {
+    start += 1;
+  }
+  if (start === len) {
+    return { ok: false, status: 401, error: "Invalid Bearer token." };
+  }
+  let end = len;
+  while (end > start && isAsciiSpace(authHeader.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  for (let i = start; i < end; i += 1) {
+    const c = authHeader.charCodeAt(i);
+    if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) {
+      return { ok: false, status: 401, error: "Expected Authorization: Bearer <token>." };
+    }
+  }
+  const provided = authHeader.slice(start, end);
   if (!provided || !timingSafeEqualStr(provided, expectedToken)) {
     return { ok: false, status: 401, error: "Invalid Bearer token." };
   }

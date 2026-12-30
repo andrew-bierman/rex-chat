@@ -529,6 +529,37 @@ describe("rat-service failure handling", () => {
     expect(fs.readdirSync(path.join(root, "sessions"))).toEqual([]);
   });
 
+  test("a new owner's first answer is given the start timeout, not the request default", async () => {
+    const root = makeTempStateDir("svc-slow-first-answer");
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    // An owner that takes 300ms to answer: well inside the 5s every other
+    // request gets, so only the start timeout can be what cuts it off.
+    const slowOwner = async ({ stateDir }: { stateDir: string }) => {
+      const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+        socket.resume();
+        socket.on("error", () => {});
+        socket.on("end", () => {
+          setTimeout(() => {
+            if (!socket.destroyed) socket.end(JSON.stringify({ result: { acp_session_id: "acp-slow" } }));
+          }, 300);
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(path.join(stateDir, "sock"), resolve));
+      cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    };
+
+    const patient = await liveService(path.join(root, "patient"), { spawnOwner: slowOwner });
+    cleanups.push(() => patient.stop(true));
+    expect((await createSession(patient, { preset_id: "mock-acp" })).status).toBe(201);
+
+    const hasty = await liveService(path.join(root, "hasty"), { spawnOwner: slowOwner, ownerStartTimeoutMs: 50 });
+    cleanups.push(() => hasty.stop(true));
+    const res = await createSession(hasty, { preset_id: "mock-acp" });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { error: string }).error).toContain("timed out after 50ms");
+    expect(fs.readdirSync(path.join(root, "hasty", "sessions"))).toEqual([]);
+  });
+
   test("rejects a cwd that is not an existing directory before spawning", async () => {
     const root = makeTempStateDir("svc-cwd");
     cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));

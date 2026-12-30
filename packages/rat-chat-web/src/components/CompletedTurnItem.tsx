@@ -34,6 +34,30 @@ export function extractTurnCopyText(turn: CompletedTurn, role: "user" | "assista
   return richText || (turn.reply ?? "").trim();
 }
 
+export function normalizeUserPromptEntries(
+  entries: RichEntry[] | undefined,
+): RichEntry[] | undefined {
+  if (!entries?.length) return undefined;
+  let needsCopy = false;
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entries[i].source !== "user") {
+      needsCopy = true;
+      break;
+    }
+  }
+  if (!needsCopy) return entries;
+  return entries.map((entry) =>
+    entry.source === "user"
+      ? entry
+      : {
+          source: "user",
+          content: entry.content,
+          tool_content: entry.tool_content,
+          notice: entry.notice,
+        },
+  );
+}
+
 export interface CompletedTurnItemProps {
   turn: CompletedTurn;
   index: number;
@@ -49,8 +73,18 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
 }: CompletedTurnItemProps) {
   const hasPrompt = Boolean(turn.prompt || (turn.content?.prompt?.length ?? 0) > 0);
   const hasReply = Boolean(turn.reply || (turn.content?.reply?.length ?? 0) > 0);
-  const userCopyText = hasPrompt ? extractTurnCopyText(turn, "user") : "";
-  const assistantCopyText = hasReply ? extractTurnCopyText(turn, "assistant") : "";
+  const userCopyText = useMemo(
+    () => (hasPrompt ? extractTurnCopyText(turn, "user") : ""),
+    [turn, hasPrompt],
+  );
+  const assistantCopyText = useMemo(
+    () => (hasReply ? extractTurnCopyText(turn, "assistant") : ""),
+    [turn, hasReply],
+  );
+  const userPromptEntries = useMemo(
+    () => normalizeUserPromptEntries(turn.content?.prompt),
+    [turn.content?.prompt],
+  );
   const metrics = useMemo(() => summarizeTurnMetrics(turn), [turn]);
   const usage = useMemo(
     () => summarizeTurnUsage(turn, durationMs),
@@ -130,14 +164,9 @@ export const CompletedTurnItem = memo(function CompletedTurnItem({
             {turn.prompt && (
               <p className="whitespace-pre-wrap text-sm">{turn.prompt}</p>
             )}
-            {turn.content?.prompt?.map((entry, entryIdx) => (
+            {userPromptEntries?.map((entry, entryIdx) => (
               <RichBlockView
-                entry={{
-                  source: "user",
-                  content: entry.content,
-                  tool_content: entry.tool_content,
-                  notice: entry.notice,
-                }}
+                entry={entry}
                 key={`p-${index}-${entryIdx}`}
               />
             ))}
