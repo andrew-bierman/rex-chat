@@ -18,7 +18,7 @@ Usage:
   rat-chat open <state-dir> [--owner <bin>] [--origin-block <id>] [--transparent] [--theme <name>]
   rat-chat resume <state-dir> [--owner <bin>] [--origin-block <id>] [--transparent] [--theme <name>]
   rat-chat serve <state-dir> [--owner <bin>] [--port <n>] [--theme <name>]
-  rat-chat mirror --session <rex-session> --block <rex-block> [--agent <name>] [--cwd <dir>] [--transparent] [--theme <name>] [--port <n>] [--serve-only]
+  rat-chat mirror --session <rex-session> --block <rex-block> [--server <host>] [--agent <name>] [--cwd <dir>] [--transparent] [--theme <name>] [--port <n>] [--serve-only]
   rat-chat setup
   rat-chat --help | --version
 
@@ -34,6 +34,7 @@ Options:
   --owner <bin>       Path to rat-rex-owner binary (default: RAT_REX_OWNER or "rat-rex-owner")
   --session-id <id>   Attach to an existing ACP session ID (via session/resume or session/load)
   --origin-block <id> Rex block ID to bind the owner journal to (sets RAT_ORIGIN_BLOCK)
+  --server, -S <host> Remote Rex server host for "mirror" (passes -S <host> to rex)
   --transparent       Enable transparent PixelGUI WebView window
   --theme <name>   Theme preset name (default: RAT_THEME or "auto")
   --port <n>       Port for "serve" mode (default: 0 / ephemeral)
@@ -49,6 +50,7 @@ interface ParsedArgs {
   originBlock?: string;
   rexSession?: string;
   rexBlock?: string;
+  rexServer?: string;
   agentName?: string;
   cwd?: string;
   serveOnly?: boolean;
@@ -97,6 +99,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   let originBlock = process.env.RAT_ORIGIN_BLOCK || undefined;
   let rexSession: string | undefined;
   let rexBlock: string | undefined;
+  let rexServer: string | undefined;
   let agentName: string | undefined;
   let cwd: string | undefined;
   let serveOnly = false;
@@ -116,6 +119,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       rexSession = optionValue(mainArgs, ++i, "--session requires a Rex session ID.");
     } else if (arg === "--block") {
       rexBlock = optionValue(mainArgs, ++i, "--block requires a Rex block ID.");
+    } else if (arg === "--server" || arg === "-S") {
+      rexServer = optionValue(mainArgs, ++i, `${arg} requires a Rex server host.`);
     } else if (arg === "--agent") {
       agentName = optionValue(mainArgs, ++i, "--agent requires an agent name.");
     } else if (arg === "--cwd") {
@@ -160,6 +165,7 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
     originBlock,
     rexSession,
     rexBlock,
+    rexServer,
     agentName,
     cwd,
     serveOnly,
@@ -706,6 +712,7 @@ async function main(): Promise<number> {
     const transport = new RexTerminalMirrorTransport({
       sessionId: parsed.rexSession!,
       blockId: parsed.rexBlock!,
+      server: parsed.rexServer,
       agent: parsed.agentName,
       cwd: parsed.cwd,
     });
