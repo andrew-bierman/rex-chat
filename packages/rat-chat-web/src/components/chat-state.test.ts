@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { ChatState } from "../api/types";
+import type { ChatState, CompletedTurn, PermissionOffer, TurnEvent } from "../api/types";
 import {
   canSendPrompt,
   canStopTurn,
@@ -9,6 +9,11 @@ import {
   isTrustedClick,
   mapToolStatusToPartState,
   mergeChatState,
+  reconcileChatState,
+  RESYNC_INTERVAL_MS,
+  resyncDelay,
+  type ChatStateOrigin,
+  type ChatStateUpdate,
 } from "./chat-state";
 
 function makeState(overrides: Partial<ChatState> = {}): ChatState {
@@ -222,13 +227,12 @@ describe("mergeChatState history", () => {
     expect(merged?.completedTurns).toEqual([turn(2)]);
   });
 
-  it("does not splice in turns from beyond a gap", () => {
-    const merged = mergeChatState(
-      null,
-      makeState({ history_from: 5, history: [turn(5)] }),
-      [turn(0)],
-    );
-    expect(merged?.completedTurns).toEqual([turn(0)]);
+  it("rejects a frame whose turns start beyond a gap", () => {
+    const known = [turn(0)];
+    expect(
+      mergeChatState(null, makeState({ history_from: 5, history: [turn(5)] }), known),
+    ).toBeNull();
+    expect(known).toEqual([turn(0)]);
   });
 
   it("asks for a resync when events are elided but the turn moved on", () => {
@@ -243,6 +247,201 @@ describe("mergeChatState history", () => {
     expect(mergeChatState(prev, elided("t-2", 2), [])).toBeNull();
     expect(mergeChatState(makeState({ revision: 5 }), elided("t-1", 2), [])).toBeNull();
     expect(mergeChatState(null, elided("t-1", 2), [])).toBeNull();
+  });
+});
+
+describe("reconcileChatState ordering", () => {
+  const text = (value: string): TurnEvent => ({ kind: "assistant_text", text: value });
+  const offer: PermissionOffer = {
+    turn_id: "t-1",
+    permission_id: "1",
+    option_id: "allow_once",
+    label: "Allow once",
+    title: "Run tests",
+  };
+
+  /** Feeds states in arrival order, as ChatApp does, and records each outcome. */
+  function replay(start: ChatState | null, turns: CompletedTurn[] = []) {
+    let state = start;
+    let completedTurns = turns;
+    const kinds: ChatStateUpdate["kind"][] = [];
+    return {
+      kinds,
+      receive(origin: ChatStateOrigin, incoming: ChatState) {
+        const update = reconcileChatState(state, incoming, completedTurns, origin);
+        kinds.push(update.kind);
+        if (update.kind === "applied") {
+          state = update.state;
+          completedTurns = update.completedTurns;
+        }
+      },
+      current: () => ({ state, completedTurns }),
+    };
+  }
+
+  const awaitingPermission = makeState({
+    revision: 1,
+    status: "Working…",
+    turn: { id: "t-1", cursor: 2, active: true, events: [text("a")] },
+    offers: [offer],
+  });
+
+  it("finishes the turn when the permission reply arrives after the final stream frame", () => {
+    const chat = replay(awaitingPermission);
+    const done = [text("a"), text("b")];
+
+    chat.receive(
+      "stream",
+      makeState({ revision: 2, turn: { id: "t-1", cursor: 4, active: false, events: done } }),
+    );
+    chat.receive(
+      "response",
+      makeState({
+        revision: 2,
+        status: "Permission response queued",
+        turn: { id: "t-1", cursor: 3, active: true, events: [text("a")] },
+      }),
+    );
+    chat.receive(
+      "stream",
+      makeState({
+        revision: 3,
+        submission: "complete",
+        status: "Turn complete",
+        history: [{ prompt: "p", reply: "ab" }],
+        turn: { id: "t-1", cursor: 4, active: false, events: null },
+      }),
+    );
+
+    expect(chat.kinds).toEqual(["applied", "stale", "applied"]);
+    const { state, completedTurns } = chat.current();
+    expect(state?.revision).toBe(3);
+    expect(state?.status).toBe("Turn complete");
+    expect(state?.turn).toEqual({ id: "t-1", cursor: 4, active: false, events: done });
+    expect(completedTurns).toEqual([{ prompt: "p", reply: "ab" }]);
+  });
+
+  it("keeps permission offers when the send reply arrives after them", () => {
+    const chat = replay(makeState({ revision: 1 }));
+
+    chat.receive("stream", { ...awaitingPermission, revision: 2, pending: "run it" });
+    chat.receive(
+      "response",
+      makeState({ revision: 2, status: "Sending…", pending: "run it", offers: [] }),
+    );
+
+    expect(chat.kinds).toEqual(["applied", "stale"]);
+    expect(chat.current().state?.offers).toEqual([offer]);
+    expect(chat.current().state?.turn?.id).toBe("t-1");
+  });
+
+  it("applies the usual order, where the reply comes before its stream frames", () => {
+    const chat = replay(awaitingPermission);
+
+    chat.receive(
+      "response",
+      makeState({
+        revision: 2,
+        status: "Permission response queued",
+        turn: { id: "t-1", cursor: 3, active: true, events: [text("a")] },
+      }),
+    );
+    // Same revision as the reply, but the agent has moved on.
+    chat.receive(
+      "stream",
+      makeState({
+        revision: 2,
+        turn: { id: "t-1", cursor: 4, active: true, events: [text("a"), text("b")] },
+      }),
+    );
+    chat.receive(
+      "stream",
+      makeState({ revision: 3, turn: { id: "t-1", cursor: 4, active: false, events: null } }),
+    );
+
+    expect(chat.kinds).toEqual(["applied", "applied", "applied"]);
+    expect(chat.current().state?.turn).toEqual({
+      id: "t-1",
+      cursor: 4,
+      active: false,
+      events: [text("a"), text("b")],
+    });
+  });
+
+  it("applies the first loaded state, and ignores it once the stream has delivered one", () => {
+    const loaded = makeState({ revision: 0, history: [{ prompt: "p", reply: "r" }] });
+
+    const first = replay(null);
+    first.receive("response", loaded);
+    expect(first.kinds).toEqual(["applied"]);
+    expect(first.current().completedTurns).toEqual(loaded.history);
+
+    const late = replay(null);
+    late.receive("stream", { ...loaded, status: "Working…" });
+    late.receive("response", loaded);
+    expect(late.kinds).toEqual(["applied", "stale"]);
+    expect(late.current().state?.status).toBe("Working…");
+  });
+
+  it("treats an older revision as stale from either origin, even when it is a delta", () => {
+    const current = makeState({ revision: 5 });
+    const older = makeState({
+      revision: 4,
+      history_from: 9,
+      turn: { id: "t-9", cursor: 9, active: true, events: null },
+    });
+    expect(reconcileChatState(current, older, [], "stream").kind).toBe("stale");
+    expect(reconcileChatState(current, older, [], "response").kind).toBe("stale");
+  });
+
+  it("reports a gap when elided events do not match the current turn", () => {
+    const elided = (id: string, cursor: number) =>
+      makeState({ revision: 2, turn: { id, cursor, active: true, events: null } });
+    const kind = (current: ChatState | null, incoming: ChatState) =>
+      reconcileChatState(current, incoming, [], "stream").kind;
+
+    expect(kind(awaitingPermission, elided("t-1", 3))).toBe("gap");
+    expect(kind(awaitingPermission, elided("t-2", 2))).toBe("gap");
+    expect(kind(makeState(), elided("t-1", 2))).toBe("gap");
+    expect(kind(null, elided("t-1", 2))).toBe("gap");
+    expect(kind(awaitingPermission, elided("t-1", 2))).toBe("applied");
+  });
+
+  it("reports a gap when history starts beyond the known turns", () => {
+    const known = [{ prompt: "p0", reply: "r0" }];
+    const kind = (historyFrom: number) =>
+      reconcileChatState(makeState(), makeState({ revision: 2, history_from: historyFrom }), known, "stream").kind;
+
+    expect(kind(2)).toBe("gap");
+    expect(kind(1)).toBe("applied");
+  });
+
+  it("recovers from a gap with the full first frame of a new stream", () => {
+    const chat = replay(awaitingPermission);
+    const full = makeState({
+      revision: 1,
+      turn: { id: "t-1", cursor: 5, active: false, events: [text("a"), text("b")] },
+    });
+
+    chat.receive("stream", { ...full, turn: { id: "t-1", cursor: 5, active: false, events: null } });
+    expect(chat.current().state).toEqual(awaitingPermission);
+
+    chat.receive("stream", full);
+    expect(chat.kinds).toEqual(["gap", "applied"]);
+    expect(chat.current().state).toEqual(full);
+  });
+});
+
+describe("resyncDelay", () => {
+  it("resyncs at once the first time and after a quiet interval", () => {
+    expect(resyncDelay(null, 50)).toBe(0);
+    expect(resyncDelay(100, 100 + RESYNC_INTERVAL_MS)).toBe(0);
+    expect(resyncDelay(100, 100 + RESYNC_INTERVAL_MS * 5)).toBe(0);
+  });
+
+  it("delays a resync that follows another too closely", () => {
+    expect(resyncDelay(100, 100)).toBe(RESYNC_INTERVAL_MS);
+    expect(resyncDelay(100, 350)).toBe(RESYNC_INTERVAL_MS - 250);
   });
 });
 
