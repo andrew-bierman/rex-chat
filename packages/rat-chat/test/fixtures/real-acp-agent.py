@@ -100,6 +100,12 @@ def request_permission(perm_id: str, title: str) -> dict:
             permission_queues.pop(perm_id, None)
 
 
+def pace(text: str, seconds: float) -> None:
+    """For "PACED" prompts, keep the turn running long enough to observe it."""
+    if "PACED" in text:
+        time.sleep(seconds)
+
+
 def handle_prompt(req_id, params: dict) -> None:
     cancel_event.clear()
     text = extract_text(params)
@@ -110,7 +116,9 @@ def handle_prompt(req_id, params: dict) -> None:
         if outcome.get("outcome") == "selected" and outcome.get("optionId") == "allow-once":
             record_audit("permission:allow")
             update("tool_call_update", toolCallId="tool-approve", status="completed")
+            pace(text, 0.3)
             update("agent_message_chunk", content={"type": "text", "text": "APPROVED_TOOL_OK"})
+            pace(text, 1.5)
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
         elif cancel_event.is_set():
             send({"id": req_id, "result": {"stopReason": "cancelled"}})
@@ -126,7 +134,9 @@ def handle_prompt(req_id, params: dict) -> None:
         if outcome.get("outcome") == "selected" and outcome.get("optionId") == "reject-once":
             record_audit("permission:deny")
             update("tool_call_update", toolCallId="tool-deny", status="failed")
+            pace(text, 0.3)
             update("agent_message_chunk", content={"type": "text", "text": "DENIED_TOOL_OK"})
+            pace(text, 1.5)
             send({"id": req_id, "result": {"stopReason": "end_turn"}})
         elif cancel_event.is_set():
             send({"id": req_id, "result": {"stopReason": "cancelled"}})
