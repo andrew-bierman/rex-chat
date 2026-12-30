@@ -35,6 +35,10 @@ rat-service start --port 7337 --public-url https://$(tailscale status --json | j
 tailscale serve --bg http://127.0.0.1:7337
 ```
 
+### Compression
+
+JSON responses of about 1.4 KB or more are sent with `Content-Encoding: gzip` when the request has `Accept-Encoding: gzip`. `URLSession`, browsers and most HTTP libraries send that header and decompress by themselves; with `curl`, pass `--compressed`. Event streams are never compressed.
+
 ---
 
 ## 2. Authentication
