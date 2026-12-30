@@ -49,6 +49,19 @@ function attachmentShapeError(attachments: unknown): string | null {
   return null;
 }
 
+/** Answers `events` as the real owner does. See `snapshot_json` in rust/rat-core/src/wire/interaction.rs. */
+export function liveTurnReply(turn: TurnSnapshot | null, turnId: unknown, asked: unknown): Record<string, unknown> {
+  const cursor = typeof asked === "number" ? asked : 0;
+  if (turnId === undefined ? cursor !== 0 : turnId !== turn?.id) return { error: "Unknown live turn" };
+  if (!turn) return { result: { turn: null } };
+  if (cursor > turn.cursor) return { error: "Cursor beyond the live turn" };
+  // Each event is one step of the cursor; older ones are no longer queued.
+  const oldest = turn.cursor - turn.events.length;
+  const behind = cursor > 0 && cursor < oldest;
+  const events = turn.events.slice(Math.max(0, cursor - oldest));
+  return { result: { turn: { ...turn, dropped: turn.dropped || behind, events } } };
+}
+
 /** Polls until `predicate` returns a truthy value, instead of sleeping a fixed time. */
 export async function waitFor<T>(
   predicate: () => T | Promise<T>,
@@ -133,7 +146,7 @@ export async function startMockOwner(
       }
 
       if (req.op === "events") {
-        socket.end(JSON.stringify({ result: { turn: currentTurn } }));
+        socket.end(JSON.stringify(liveTurnReply(currentTurn, req.turn_id, req.cursor)));
         return;
       }
 
