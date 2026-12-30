@@ -22,7 +22,9 @@ import {
   emptyStateCopy,
   extractLiveTurnView,
   isSendSettled,
-  mergeChatState,
+  reconcileChatState,
+  resyncDelay,
+  type ChatStateOrigin,
 } from "./chat-state";
 import { ChatComposer } from "./ChatComposer";
 import { ChatHeader, type ConnectionState, type ThemeMode } from "./ChatHeader";
@@ -237,6 +239,8 @@ export function ChatApp() {
   const stateRef = useRef<ChatState | null>(null);
   const completedRef = useRef<CompletedTurn[]>([]);
   const sendRevisionRef = useRef<number | null>(null);
+  const lastResyncAtRef = useRef<number | null>(null);
+  const resyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeTurnTimingRef = useRef<{
     turnId: string | null;
     startedAt: number;
@@ -262,23 +266,36 @@ export function ChatApp() {
     }
   }, []);
 
+  // Reopens the event stream, whose first frame is always complete. The
+  // connection itself is healthy, so the reconnect banner stays hidden.
+  const requestResync = useCallback(() => {
+    if (resyncTimerRef.current !== null) return;
+    resyncTimerRef.current = setTimeout(() => {
+      resyncTimerRef.current = null;
+      lastResyncAtRef.current = performance.now();
+      setReconnectSeq((prev) => prev + 1);
+    }, resyncDelay(lastResyncAtRef.current, performance.now()));
+  }, []);
+
   const applyIncomingState = useCallback(
-    (incoming: ChatState) => {
-      const merged = mergeChatState(
+    (incoming: ChatState, origin: ChatStateOrigin) => {
+      const update = reconcileChatState(
         stateRef.current,
         incoming,
         completedRef.current,
+        origin,
       );
-      if (!merged) return;
+      if (update.kind === "gap") requestResync();
+      if (update.kind !== "applied") return;
 
-      stateRef.current = merged.state;
-      completedRef.current = merged.completedTurns;
-      setState(merged.state);
-      setCompletedTurns(merged.completedTurns);
+      stateRef.current = update.state;
+      completedRef.current = update.completedTurns;
+      setState(update.state);
+      setCompletedTurns(update.completedTurns);
 
       settleSend();
     },
-    [settleSend],
+    [settleSend, requestResync],
   );
 
   const handleRetryConnection = useCallback(() => {
@@ -307,6 +324,8 @@ export function ChatApp() {
 
   useEffect(() => {
     let active = true;
+    // Whether this subscription has delivered a frame yet.
+    let streamDelivered = false;
 
     void client
       .getState()
@@ -315,7 +334,11 @@ export function ChatApp() {
           setConnectionState("live");
           setRetrying(false);
           if (!uncertainRef.current) setLocalNotice("");
-          applyIncomingState(initial);
+          // This state was requested after every earlier stream closed, so only
+          // a frame from this subscription can be newer at the same revision.
+          // Until one arrives it ranks like a frame, which keeps a retry useful
+          // while the stream is down.
+          applyIncomingState(initial, streamDelivered ? "response" : "stream");
         }
       })
       .catch((err) => {
@@ -331,10 +354,11 @@ export function ChatApp() {
     const unsubscribe = client.subscribe(
       (next) => {
         if (active) {
+          streamDelivered = true;
           setConnectionState("live");
           setRetrying(false);
           if (!uncertainRef.current) setLocalNotice("");
-          applyIncomingState(next);
+          applyIncomingState(next, "stream");
         }
       },
       (err) => {
@@ -349,6 +373,12 @@ export function ChatApp() {
     return () => {
       active = false;
       unsubscribe();
+      // The stream is about to reopen, or the chat is closing. Either way a
+      // resync still waiting has nothing left to do.
+      if (resyncTimerRef.current !== null) {
+        clearTimeout(resyncTimerRef.current);
+        resyncTimerRef.current = null;
+      }
     };
   }, [client, applyIncomingState, reconnectSeq]);
 
@@ -367,7 +397,7 @@ export function ChatApp() {
           sendRevisionRef.current = next.revision;
           setAwaitingSend(true);
         }
-        applyIncomingState(next);
+        applyIncomingState(next, "response");
         settleSend();
       } catch (error) {
         const isDefinitive =
