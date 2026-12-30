@@ -3,6 +3,7 @@ import {
   clearHighlightCacheForTest,
   highlightCacheSizeForTest,
   highlightCodeCached,
+  languageFromPath,
   normalizeCodeLanguage,
   splitCodeLines,
 } from "./code-highlight";
@@ -94,5 +95,15 @@ describe("code-highlight", () => {
       highlightCodeCached(`const v${i} = ${i};`, "ts");
     }
     expect(highlightCacheSizeForTest()).toBeLessThanOrEqual(160);
+  });
+
+  test("languageFromPath infers languages from file paths, URIs, and special filenames", () => {
+    expect(languageFromPath("src/components/DiffView.tsx")).toBe("tsx");
+    expect(languageFromPath("file:///workspace/rust/rat-core/src/lib.rs")).toBe("rs");
+    expect(languageFromPath("Dockerfile.prod")).toBe("bash");
+    expect(languageFromPath("Cargo.lock")).toBe("toml");
+    expect(languageFromPath("README.MD?raw=1")).toBe("md");
+    expect(languageFromPath("binary.unknown")).toBeUndefined();
+    expect(languageFromPath(undefined)).toBeUndefined();
   });
 });
