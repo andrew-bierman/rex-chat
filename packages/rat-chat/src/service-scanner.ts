@@ -63,6 +63,27 @@ export function writeSessionMeta(stateDir: string, meta: SessionMeta): void {
   fs.writeFileSync(path.join(stateDir, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
 }
 
+/** Names of the session directories, or null when the root cannot be read. */
+export function listStateDirs(sessionsDir: string): string[] | null {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
+  return entries
+    .filter((entry) => {
+      if (entry.isDirectory()) return true;
+      if (!entry.isSymbolicLink()) return false;
+      try {
+        return fs.statSync(path.join(sessionsDir, entry.name)).isDirectory();
+      } catch {
+        return false;
+      }
+    })
+    .map((entry) => entry.name);
+}
+
 export interface SessionScannerDeps {
   demo: boolean;
   sessionsDir: string;
@@ -122,26 +143,6 @@ export function createSessionScanner(deps: SessionScannerDeps) {
     };
   }
 
-  function listStateDirs(): string[] | null {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
-    }
-    return entries
-      .filter((entry) => {
-        if (entry.isDirectory()) return true;
-        if (!entry.isSymbolicLink()) return false;
-        try {
-          return fs.statSync(path.join(sessionsDir, entry.name)).isDirectory();
-        } catch {
-          return false;
-        }
-      })
-      .map((entry) => entry.name);
-  }
-
   async function scanSession(id: string): Promise<void> {
     // createSession registers its own controller once the owner is up.
     if (creating.has(id)) return;
@@ -180,7 +181,7 @@ export function createSessionScanner(deps: SessionScannerDeps) {
 
   async function scanSessions(): Promise<SessionSummary[]> {
     if (!demo) {
-      const ids = listStateDirs();
+      const ids = listStateDirs(sessionsDir);
       if (ids) {
         // Forget sessions whose directory has been removed.
         const present = new Set(ids);
@@ -223,5 +224,10 @@ export function createSessionScanner(deps: SessionScannerDeps) {
     return refreshInFlight;
   }
 
-  return { refreshSessions };
+  /** What is known about a session now, without asking its owner. */
+  function describeSession(id: string): SessionSummary {
+    return controllers.get(id)?.summary(getHostLocation()) ?? offlineSummary(id, path.join(sessionsDir, id));
+  }
+
+  return { refreshSessions, listSessionIds: () => listStateDirs(sessionsDir), describeSession };
 }
