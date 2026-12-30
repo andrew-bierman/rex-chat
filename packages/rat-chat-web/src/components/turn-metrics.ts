@@ -26,28 +26,40 @@ export interface SessionUsageSummary {
   timedTurns: number;
 }
 
+type BaseTurnUsage = Omit<TurnUsageMetrics, "durationMs">;
+
+interface CachedBaseTurnUsage {
+  promptRef: string;
+  replyRef: string;
+  contentRef: CompletedTurn["content"];
+  promptLen: number;
+  replyLen: number;
+  usage: BaseTurnUsage;
+}
+
 const DURATION_STORAGE_PREFIX = "rat_turn_durations:";
 const MAX_STORED_DURATIONS = 500;
 
-function isWordChar(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) || // 0-9
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) || // a-z
-    code === 95 // _
-  );
-}
+// ASCII character classes: 0 = punctuation/other, 1 = whitespace, 2 = word ([0-9A-Za-z_]).
+const ASCII_CHAR_CLASS = (() => {
+  const table = new Uint8Array(128);
+  table[9] = 1;
+  table[10] = 1;
+  table[13] = 1;
+  table[32] = 1;
+  for (let c = 48; c <= 57; c += 1) table[c] = 2;
+  for (let c = 65; c <= 90; c += 1) table[c] = 2;
+  for (let c = 97; c <= 122; c += 1) table[c] = 2;
+  table[95] = 2;
+  return table;
+})();
 
-function isWhitespace(code: number): boolean {
-  return code === 32 || code === 9 || code === 10 || code === 13;
-}
+const baseTurnUsageCache = new WeakMap<CompletedTurn, CachedBaseTurnUsage>();
 
 function isCjkOrSymbol(code: number): boolean {
   return (
-    (code >= 0x3000 && code <= 0x9fff) ||
-    (code >= 0xac00 && code <= 0xd7af) ||
-    (code >= 0xf900 && code <= 0xfaff) ||
-    code >= 0xd800
+    code >= 0x3000 &&
+    (code <= 0x9fff || code >= 0xd800 || (code >= 0xac00 && code <= 0xd7af))
   );
 }
 
@@ -64,21 +76,25 @@ export function estimateTokenCount(text: string | null | undefined): number {
 
   while (i < len) {
     const code = text.charCodeAt(i);
-    if (isWhitespace(code)) {
-      i += 1;
-      continue;
-    }
-    if (isWordChar(code)) {
-      const start = i;
-      i += 1;
-      while (i < len && isWordChar(text.charCodeAt(i))) {
+    if (code < 128) {
+      const cls = ASCII_CHAR_CLASS[code];
+      if (cls === 1) {
         i += 1;
+        continue;
       }
-      const runLen = i - start;
-      tokens += runLen <= 4 ? 1 : Math.ceil(runLen / 4);
-      continue;
-    }
-    if (isCjkOrSymbol(code)) {
+      if (cls === 2) {
+        const start = i;
+        i += 1;
+        while (i < len) {
+          const next = text.charCodeAt(i);
+          if (next >= 128 || ASCII_CHAR_CLASS[next] !== 2) break;
+          i += 1;
+        }
+        const runLen = i - start;
+        tokens += runLen <= 4 ? 1 : (runLen + 3) >> 2;
+        continue;
+      }
+    } else if (isCjkOrSymbol(code)) {
       // Surrogate pairs count as one astral glyph (~2 tokens).
       if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
         tokens += 2;
@@ -89,18 +105,20 @@ export function estimateTokenCount(text: string | null | undefined): number {
       }
       continue;
     }
+
     // Punctuation / operator runs (code syntax) typically pack ~2 chars/token.
     const start = i;
     i += 1;
-    while (
-      i < len &&
-      !isWhitespace(text.charCodeAt(i)) &&
-      !isWordChar(text.charCodeAt(i)) &&
-      !isCjkOrSymbol(text.charCodeAt(i))
-    ) {
+    while (i < len) {
+      const next = text.charCodeAt(i);
+      if (next < 128) {
+        if (ASCII_CHAR_CLASS[next] !== 0) break;
+      } else if (isCjkOrSymbol(next)) {
+        break;
+      }
       i += 1;
     }
-    tokens += Math.ceil((i - start) / 2);
+    tokens += (i - start + 1) >> 1;
   }
 
   return tokens;
@@ -183,13 +201,29 @@ function entryTextTokens(entry: RichEntry): number {
   return 0;
 }
 
-export function summarizeTurnUsage(
-  turn: CompletedTurn,
-  durationMs?: number | null,
-): TurnUsageMetrics {
+function getBaseTurnUsage(turn: CompletedTurn): BaseTurnUsage {
+  const promptEntries = turn.content?.prompt;
+  const replyEntries = turn.content?.reply;
+  const promptLen = promptEntries?.length ?? -1;
+  const replyLen = replyEntries?.length ?? -1;
+
+  const cached = baseTurnUsageCache.get(turn);
+  if (
+    cached &&
+    cached.promptRef === turn.prompt &&
+    cached.replyRef === turn.reply &&
+    cached.contentRef === turn.content &&
+    cached.promptLen === promptLen &&
+    cached.replyLen === replyLen
+  ) {
+    return cached.usage;
+  }
+
   let promptTokens = estimateTokenCount(turn.prompt);
-  for (const entry of turn.content?.prompt ?? []) {
-    promptTokens += entryTextTokens(entry);
+  if (promptEntries) {
+    for (let i = 0; i < promptEntries.length; i += 1) {
+      promptTokens += entryTextTokens(promptEntries[i]!);
+    }
   }
 
   let replyTokens = 0;
@@ -197,8 +231,9 @@ export function summarizeTurnUsage(
   let toolTokens = 0;
   let codeBlocks = 0;
 
-  if (turn.content?.reply?.length) {
-    for (const entry of turn.content.reply) {
+  if (replyEntries && replyEntries.length > 0) {
+    for (let i = 0; i < replyEntries.length; i += 1) {
+      const entry = replyEntries[i]!;
       if (entry.tool_content) {
         toolTokens += entryTextTokens(entry);
       } else if (entry.source === "thought") {
@@ -217,18 +252,44 @@ export function summarizeTurnUsage(
     codeBlocks = countFencedCodeBlocks(turn.reply);
   }
 
-  const normalizedDuration =
-    typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
-      ? durationMs
-      : null;
-
-  return {
+  const usage: BaseTurnUsage = {
     promptTokens,
     replyTokens,
     thoughtTokens,
     toolTokens,
     totalTokens: promptTokens + replyTokens + thoughtTokens + toolTokens,
     codeBlocks,
+  };
+
+  baseTurnUsageCache.set(turn, {
+    promptRef: turn.prompt,
+    replyRef: turn.reply,
+    contentRef: turn.content,
+    promptLen,
+    replyLen,
+    usage,
+  });
+
+  return usage;
+}
+
+export function summarizeTurnUsage(
+  turn: CompletedTurn,
+  durationMs?: number | null,
+): TurnUsageMetrics {
+  const base = getBaseTurnUsage(turn);
+  const normalizedDuration =
+    typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
+      ? durationMs
+      : null;
+
+  return {
+    promptTokens: base.promptTokens,
+    replyTokens: base.replyTokens,
+    thoughtTokens: base.thoughtTokens,
+    toolTokens: base.toolTokens,
+    totalTokens: base.totalTokens,
+    codeBlocks: base.codeBlocks,
     durationMs: normalizedDuration,
   };
 }
@@ -280,13 +341,13 @@ export function summarizeSessionUsage(
   let timedTurns = 0;
 
   for (let i = 0; i < turns.length; i += 1) {
+    const base = getBaseTurnUsage(turns[i]!);
+    totalTokens += base.totalTokens;
+    promptTokens += base.promptTokens;
+    outputTokens += base.replyTokens + base.thoughtTokens;
     const duration = durations?.get(i);
-    const usage = summarizeTurnUsage(turns[i], duration);
-    totalTokens += usage.totalTokens;
-    promptTokens += usage.promptTokens;
-    outputTokens += usage.replyTokens + usage.thoughtTokens;
-    if (usage.durationMs !== null) {
-      totalDurationMs += usage.durationMs;
+    if (typeof duration === "number" && Number.isFinite(duration) && duration >= 0) {
+      totalDurationMs += duration;
       timedTurns += 1;
     }
   }

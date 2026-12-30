@@ -17,11 +17,17 @@ describe("tool-block-state", () => {
     expect(formatByteSize(2 * 1024 * 1024)).toBe("2.0 MB");
   });
 
-  test("summarizeToolText counts lines, bytes, and extracts first non-empty preview", () => {
+  test("summarizeToolText counts lines, exact UTF-8 bytes, and extracts first non-empty preview", () => {
     const summary = summarizeToolText("\n  \n  const x = 42;\nreturn x;\n");
     expect(summary.lineCount).toBe(5);
     expect(summary.preview).toBe("const x = 42;");
-    expect(summary.byteSize).toBeGreaterThan(20);
+    expect(summary.byteSize).toBe(new TextEncoder().encode("\n  \n  const x = 42;\nreturn x;\n").length);
+
+    const unicodeSample = "   \n⚡ café 日本語 🚀 done";
+    const unicodeSummary = summarizeToolText(unicodeSample);
+    expect(unicodeSummary.lineCount).toBe(2);
+    expect(unicodeSummary.preview).toBe("⚡ café 日本語 🚀 done");
+    expect(unicodeSummary.byteSize).toBe(new TextEncoder().encode(unicodeSample).length);
   });
 
   test("shouldAutoCollapseTool collapses only non-streaming outputs exceeding threshold", () => {
@@ -30,7 +36,7 @@ describe("tool-block-state", () => {
     expect(shouldAutoCollapseTool(TOOL_AUTO_COLLAPSE_LINES + 50, true)).toBe(false);
   });
 
-  test("summarizeTurnMetrics counts tools, diffs, thoughts, and attachments", () => {
+  test("summarizeTurnMetrics counts tools, diffs, thoughts, and attachments and caches cleanly", () => {
     const turn: CompletedTurn = {
       prompt: "inspect files",
       reply: "done",
@@ -46,12 +52,14 @@ describe("tool-block-state", () => {
         ],
       },
     };
-    expect(summarizeTurnMetrics(turn)).toEqual({
+    const first = summarizeTurnMetrics(turn);
+    expect(first).toEqual({
       tools: 2,
       diffs: 1,
       thoughts: 1,
       attachments: 1,
     });
+    expect(summarizeTurnMetrics(turn)).toBe(first);
   });
 
   test("findNextTurnWithTools wraps cleanly in both directions", () => {
