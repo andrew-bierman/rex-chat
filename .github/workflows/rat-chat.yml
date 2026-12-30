@@ -52,6 +52,12 @@ jobs:
           bun run build
           bun test
 
+      - name: Install LuaJIT for Rex plugin tests
+        run: sudo apt-get update && sudo apt-get install -y luajit
+
+      - name: Test Rex plugin & Amber compatibility
+        run: scripts/test-rex-pane.sh
+
   bun-chat:
     name: Fixture & Unit Tests (Bun + PixelGUI)
     if: github.event_name != 'pull_request'

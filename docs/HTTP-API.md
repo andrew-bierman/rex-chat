@@ -138,6 +138,12 @@ Streams lightweight session-list updates (`text/event-stream`) with `: keepalive
 - `event: session_updated` — `data: { "type": "session_updated", "session": SessionSummary }`
 - `event: permission_requested` — `data: { "type": "permission_requested", "session": SessionSummary, "permission": { "turn_id": "...", "permission_id": 1, "title": "..." } }`
 
+Every event carries an SSE `id`, and so does the opening frame. After a lost connection, send the last one back as `Last-Event-ID` to receive the events you missed, in order. The service holds the last 1,024 events. If yours are no longer held, or the service has restarted, you receive the whole list instead:
+
+- `event: resync` — `data: { "type": "resync", "sessions": [SessionSummary] }`. Replace your list with this one.
+
+An event just after a `resync` may repeat what the list already shows.
+
 ---
 
 ## 4. Per-Session State, Streaming & Controls
@@ -183,6 +189,7 @@ All per-session endpoints preserve the `ChatStateSnapshot` schema and optimistic
 | --- | --- | --- |
 | `GET /v1/sessions/:id/state` | — | `200` `ChatStateSnapshot`, `404`, `503` |
 | `GET /v1/sessions/:id/events` | — | `200` SSE (`event: state` + `: keepalive` every 15s), `404` |
+| `GET /v1/sessions/:id/events?delta=1` | — | `200` SSE (`event: delta`, see below), `404` |
 | `POST /v1/sessions/:id/send` | `{ "text": "...", "attachments": [...], "revision": 3 }` *(optional `revision`)* | `202` `ChatStateSnapshot`, `400`, `409`, `503` |
 | `POST /v1/sessions/:id/permission` | `{ "turn_id": "...", "permission_id": 1, "option_id": "allow_once", "revision": 4 }` | `202` `ChatStateSnapshot`, `400`, `409` (stale revision / expired turn / invalid offer), `503` |
 | `POST /v1/sessions/:id/stop` | `{ "turn_id": "...", "revision": 4 }` | `202` `ChatStateSnapshot`, `400`, `409` (stale revision / expired turn), `503` |
@@ -204,3 +211,21 @@ Each item in `attachments` (at most 8) is one of:
 | `{ "type": "image", "mimeType": "image/png", "data": "<base64>" }` | A PNG or JPEG image. |
 
 The service converts these to the owner's `resource_link`, `resource` and `image` forms, which are also accepted as-is. An item it cannot convert (unknown `type`, missing file, relative path) is a `400` and nothing is sent to the agent.
+
+### Delta streams
+
+`event: state` repeats the whole history on every change. For a long chat or a slow link, add `?delta=1`: each `event: delta` then carries only what changed since the frame before it. It is a `ChatStateSnapshot` with these differences:
+
+| Field | Meaning |
+| --- | --- |
+| `history_from` | Keep your first `history_from` turns and replace the rest with `history`. |
+| `turn.events_from` | Keep the first `events_from` events you hold for this `turn.id` and replace the rest with `turn.events`. |
+| `turn.append_text` | If present, first append this to the `text` of the last event you kept. |
+
+All other fields are complete in every frame. Neighbouring `assistant_text` events are joined into one, so a streaming reply is a series of short `append_text` frames:
+
+```json
+{ "...": "...", "history_from": 20, "history": [], "turn": { "id": "turn-1", "events_from": 1, "append_text": "next words", "events": [], "...": "..." } }
+```
+
+Each frame has an SSE `id` that names the history you hold. To resume, keep that history and send the id as `Last-Event-ID`: the first frame then skips the turns you have, even after a service restart. If the id no longer matches, `history_from` is `0` and the same rules rebuild everything. `applyStateDelta` in [`packages/rat-chat/src/state-delta.ts`](../packages/rat-chat/src/state-delta.ts) is the reference implementation.
