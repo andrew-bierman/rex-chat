@@ -3,10 +3,12 @@ import path from "node:path";
 
 /** The first field of every journal. See rust/rat-core/src/lib.rs. */
 const FORMAT = "rat-proof-1";
+const FORMAT_BYTES = Buffer.from(FORMAT, "utf8");
 /** Format, host, Rex session, pane and ACP session come before the turns. */
 const HEADER_FIELDS = 5;
 /** Far more than the header needs. */
 const HEADER_READ_BYTES = 8 * 1024;
+const HEADER_SCRATCH_BUF = Buffer.allocUnsafe(HEADER_READ_BYTES);
 const READ_CHUNK_BYTES = 4 * 1024 * 1024;
 /** How much text stays in memory between reads. Anything past it is read again when needed. */
 export const JOURNAL_CACHE_CHARS = 64 * 1024 * 1024;
@@ -84,7 +86,7 @@ export class JournalStore {
 
   /** Drops what is held for sessions that no longer exist. */
   retain(ids: ReadonlySet<string>): void {
-    for (const id of [...this.cache.keys()]) {
+    for (const id of this.cache.keys()) {
       if (!ids.has(id)) this.forget(id);
     }
   }
@@ -143,11 +145,27 @@ export function readJournalPane(stateDir: string): string | null {
     if (!fs.statSync(file).isFile()) return null;
     const fd = fs.openSync(file, "r");
     try {
-      const start = Buffer.alloc(HEADER_READ_BYTES);
-      const read = fs.readSync(fd, start, 0, start.length, 0);
-      const fields = start.toString("utf8", 0, read).split("\0");
-      // The last piece has no terminator yet, so it is not a whole field.
-      const pane = fields.length > HEADER_FIELDS && fields[0] === FORMAT ? fields[3] : "";
+      const read = fs.readSync(fd, HEADER_SCRATCH_BUF, 0, HEADER_READ_BYTES, 0);
+      if (read <= FORMAT_BYTES.length) return null;
+      const slice = HEADER_SCRATCH_BUF.subarray(0, read);
+      let cursor = 0;
+      let paneStart = 0;
+      let paneEnd = 0;
+      for (let fieldIdx = 0; fieldIdx < HEADER_FIELDS; fieldIdx += 1) {
+        const nul = slice.indexOf(0, cursor);
+        // Require all 5 header fields to be NUL-terminated before reading field 3.
+        if (nul < 0) return null;
+        if (fieldIdx === 0 && !slice.subarray(0, nul).equals(FORMAT_BYTES)) {
+          return null;
+        }
+        if (fieldIdx === 3) {
+          paneStart = cursor;
+          paneEnd = nul;
+        }
+        cursor = nul + 1;
+      }
+      if (paneEnd <= paneStart) return null;
+      const pane = slice.toString("utf8", paneStart, paneEnd);
       return pane.startsWith("block:") ? pane : null;
     } finally {
       fs.closeSync(fd);
@@ -162,7 +180,7 @@ async function readTurns(handle: fs.promises.FileHandle, entry: CachedJournal, e
   let position = entry.offset;
   let rest: Buffer = Buffer.alloc(0);
   let restStart = position;
-  let header: string[] = [];
+  let headerFieldsSeen = 0;
   let prompt: string | null = null;
 
   while (position < end) {
@@ -182,11 +200,12 @@ async function readTurns(handle: fs.promises.FileHandle, entry: CachedJournal, e
       start = stop + 1;
       search = start;
       if (!entry.headerRead) {
-        header.push(field.toString("utf8"));
-        if (header[0] !== FORMAT) throw new Error("Not a Rat journal.");
-        if (header.length < HEADER_FIELDS) continue;
+        if (headerFieldsSeen === 0 && !field.equals(FORMAT_BYTES)) {
+          throw new Error("Not a Rat journal.");
+        }
+        headerFieldsSeen += 1;
+        if (headerFieldsSeen < HEADER_FIELDS) continue;
         entry.headerRead = true;
-        header = [];
         entry.offset = restStart + start;
       } else if (prompt === null) {
         prompt = field.toString("utf8");
