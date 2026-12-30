@@ -529,7 +529,7 @@ describe("hardener regressions", () => {
     expect(res.status).toBe(200);
     await res.body!.cancel();
 
-    // Creating a demo session broadcasts to hostSseListeners; service remains healthy.
+    // Creating a demo session appends to the host event log; the service remains healthy.
     const created = await fetch(`${svc.url}/v1/sessions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${svc.token}`, "Content-Type": "application/json" },
