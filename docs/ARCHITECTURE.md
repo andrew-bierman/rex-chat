@@ -190,6 +190,8 @@ Both the single-session ACP bridge (`server.ts`) and `rat-service` (`service.ts`
 - **`service-sse.ts`**: Implements `serveHostEvents` (`/v1/events`) and `serveSessionEvents` (`/v1/sessions/:id/events`) with keepalives, backpressure handling, and token-rotation eviction.
 - **`host-event-log.ts`**: Holds the last 1,024 host events. Each `/v1/events` stream keeps only a position in it, so a full client queue delays events instead of losing them, and `Last-Event-ID` resumes after a disconnect.
 - **`state-delta.ts`**: Encodes `/v1/sessions/:id/events?delta=1` frames relative to the previous frame, with history ids that survive a service restart.
+- **`service-history.ts`**: Serves `/v1/search` and `/v1/sessions/:id/history` from the journals on disk, so neither depends on a running owner. `history-search.ts` matches and builds snippets, and `search-cli.ts` is the `rat-service search` command.
+- **`journal.ts`**: `JournalStore` reads owner journals without locking them. A complete turn never changes, so each read continues where the last one stopped. At most 64 Mi characters stay in memory.
 - **`demo-session.ts`**: Provides `DEMO_PRESETS` and `DemoSessionController` for `--demo` mode (deterministic synthetic streaming, tool approvals, and cancellation with no Rex or ACP dependencies).
 
 ---
@@ -427,7 +429,7 @@ flowchart TD
 | Owner IPC & session controller | `packages/rat-chat/src/owner.ts`, `session-controller.ts`, `attachments.ts` |
 | Loopback HTTP/SSE bridge | `packages/rat-chat/src/server.ts`, `http.ts` |
 | Live TUI mirror | `packages/rat-chat/src/tui-mirror.ts`, `mirror-transport.ts`, `mirror-parser.ts` |
-| Multi-session `rat-service` | `packages/rat-chat/src/service-cli.ts`, `service.ts`, `service-auth.ts`, `service-presets.ts`, `service-scanner.ts`, `service-spawner.ts`, `service-sse.ts`, `host-event-log.ts`, `state-delta.ts`, `service-types.ts`, `demo-session.ts` |
+| Multi-session `rat-service` | `packages/rat-chat/src/service-cli.ts`, `service.ts`, `service-auth.ts`, `service-presets.ts`, `service-scanner.ts`, `service-spawner.ts`, `service-sse.ts`, `host-event-log.ts`, `state-delta.ts`, `service-history.ts`, `history-search.ts`, `search-cli.ts`, `journal.ts`, `service-types.ts`, `demo-session.ts` |
 | Web frontend & delta merge | `packages/rat-chat-web/src/api/client.ts`, `api/types.ts`, `api/attachments.ts`, `components/chat-state.ts`, `App.tsx` |
 | Rust ACP owner | `rust/rat-core/src/bin/rat-rex-owner.rs`, `rust/rat-core/src/wire.rs`, `wire/interaction.rs`, `wire/content.rs`, `rust/rat-core/src/lib.rs` |
 | Rex Lua plugin | `init.lua`, `rex/rat.lua`, `rex/rex-chat.lua`, `rex/rat_pane.lua`, `rex/rat_terminal_app.lua` |

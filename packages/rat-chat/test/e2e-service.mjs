@@ -238,6 +238,19 @@ const scenarios = {
     assert.match(next.history[1].reply, /are you there/);
   },
 
+  async "saved chats stay searchable after their owner exits"({ svc }) {
+    const s = await svc.create();
+    await s.ask("find the xylophone", 1);
+    const state = await s.ask("and then the zither", 2);
+    const find = async (words) =>
+      (await svc.client.get(`/v1/search?q=${encodeURIComponent(words)}`)).body.results.find((r) => r.session.id === s.id);
+    assert.equal((await find("XYLOPHONE")).hits.at(-1).turn, 0);
+    process.kill(ownerPid(path.join(svc.sessions, s.id)), "SIGKILL");
+    assert.equal((await find("then zither")).hits[0].turn, 1);
+    const page = (await svc.client.get(`/v1/sessions/${s.id}/history`)).body;
+    assert.deepEqual(page, { from: 0, total: 2, turns: state.history.map(({ prompt, reply }) => ({ prompt, reply })) });
+  },
+
   async "a killed owner ends the turn on open streams"({ svc }) {
     const s = await svc.create();
     const stream = await s.stream();
