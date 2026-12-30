@@ -15,7 +15,7 @@ use std::{
     process::{Command, ExitCode},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, TryLockError,
+        Arc, Condvar, Mutex, TryLockError,
     },
     thread,
     time::{Duration, Instant},
@@ -155,6 +155,7 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Polls until a turn that has stopped being active has been recorded, or `limit`
 /// passes. `busy` says the session is locked; `active` says a turn is running.
+#[cfg(test)]
 fn settle(busy: impl Fn() -> bool, active: impl Fn() -> bool, limit: Duration) {
     let deadline = Instant::now() + limit;
     while busy() && !active() && Instant::now() < deadline {
@@ -162,14 +163,63 @@ fn settle(busy: impl Fn() -> bool, active: impl Fn() -> bool, limit: Duration) {
     }
 }
 
+/// Waits on `gate` until `busy()` clears, `active()` becomes true, or `limit` passes.
+/// Notifying `gate` wakes waiters immediately instead of sleeping a fixed poll tick.
+fn settle_with_condvar(
+    gate: &(Mutex<u64>, Condvar),
+    busy: impl Fn() -> bool,
+    active: impl Fn() -> bool,
+    limit: Duration,
+) {
+    let deadline = Instant::now() + limit;
+    let mut guard = gate.0.lock().unwrap();
+    while busy() && !active() {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+        else {
+            break;
+        };
+        let (next_guard, _) = gate
+            .1
+            .wait_timeout(guard, remaining.min(Duration::from_millis(5)))
+            .unwrap();
+        guard = next_guard;
+    }
+}
+
+struct SettleNotifier<'a>(&'a (Mutex<u64>, Condvar));
+
+impl Drop for SettleNotifier<'_> {
+    fn drop(&mut self) {
+        {
+            let mut gen = self.0 .0.lock().unwrap();
+            *gen = gen.wrapping_add(1);
+        }
+        self.0 .1.notify_all();
+    }
+}
+
 struct Owner {
-    discovery: Value,
+    discovery_reply: Vec<u8>,
     /// Held for as long as a turn runs.
     session: Mutex<Session<StdioAcp>>,
     /// The session's recorded turns, readable while another one runs.
     history: Mutex<Vec<Arc<Turn>>>,
+    /// Notified whenever `session` is released after a submission attempt.
+    settle_gate: (Mutex<u64>, Condvar),
     submission: Mutex<()>,
     interaction: Interaction,
+}
+
+fn serialize_rich_turn(prompt_json: &[u8], reply: &[Value]) -> Result<String> {
+    let mut buf = Vec::with_capacity(prompt_json.len() + 64 + reply.len() * 64);
+    buf.extend_from_slice(br#"{"prompt":"#);
+    buf.extend_from_slice(prompt_json);
+    buf.extend_from_slice(br#","reply":"#);
+    serde_json::to_writer(&mut buf, reply)?;
+    buf.push(b'}');
+    Ok(String::from_utf8(buf)?)
 }
 
 fn replay_page_json(
@@ -189,43 +239,52 @@ fn replay_page_json(
     } else {
         PLAIN_REPLAY_PAGE_BYTES
     };
-    let mut out = Vec::with_capacity(64 * 1024);
-    out.extend_from_slice(br#"{"result":{"cursor":0,"turns":["#);
-    // Placeholder cursor overwritten below? Even simpler: write turns into a
-    // buffer or format prefix after collecting! Let's write turns into `turns_buf`
-    // or write prefix after? Writing into `turns_buf` is 1 memcpy or we can
-    // write `{"result":{"turns":[` first and `"cursor":...` at the end!
-    // JSON object key order doesn't matter for serde_json/JS consumers.
-    out.clear();
+    let estimated_bytes: usize = turns
+        .iter()
+        .take(limit)
+        .map(|turn| {
+            turn.prompt.len()
+                + turn.reply.len()
+                + if rich {
+                    turn.rich.as_ref().map_or(0, String::len)
+                } else {
+                    0
+                }
+                + 40
+        })
+        .sum::<usize>()
+        .min(page_bytes.saturating_add(4096));
+    let mut out = Vec::with_capacity(estimated_bytes.saturating_add(64));
     out.extend_from_slice(br#"{"result":{"turns":["#);
 
-    let mut entry_buf = Vec::with_capacity(4096);
     let mut bytes = 0usize;
     let mut count = 0usize;
 
     for turn in turns.iter().take(limit) {
-        entry_buf.clear();
-        entry_buf.extend_from_slice(br#"{"prompt":"#);
-        serde_json::to_writer(&mut entry_buf, &turn.prompt)?;
-        entry_buf.extend_from_slice(br#","reply":"#);
-        serde_json::to_writer(&mut entry_buf, &turn.reply)?;
-        if rich {
-            if let Some(content) = &turn.rich {
-                serde_json::from_str::<serde::de::IgnoredAny>(content)?;
-                entry_buf.extend_from_slice(br#","content":"#);
-                entry_buf.extend_from_slice(content.as_bytes());
-            }
-        }
-        entry_buf.push(b'}');
-
-        bytes += entry_buf.len() + 1;
-        if bytes > page_bytes && count > 0 {
-            break;
-        }
+        let mark = out.len();
         if count > 0 {
             out.push(b',');
         }
-        out.extend_from_slice(&entry_buf);
+        let entry_start = out.len();
+        out.extend_from_slice(br#"{"prompt":"#);
+        serde_json::to_writer(&mut out, &turn.prompt)?;
+        out.extend_from_slice(br#","reply":"#);
+        serde_json::to_writer(&mut out, &turn.reply)?;
+        if rich {
+            if let Some(content) = &turn.rich {
+                serde_json::from_str::<serde::de::IgnoredAny>(content)?;
+                out.extend_from_slice(br#","content":"#);
+                out.extend_from_slice(content.as_bytes());
+            }
+        }
+        out.push(b'}');
+
+        let entry_len = out.len() - entry_start;
+        bytes += entry_len + 1;
+        if bytes > page_bytes && count > 0 {
+            out.truncate(mark);
+            break;
+        }
         count += 1;
     }
 
@@ -257,7 +316,8 @@ impl Owner {
     /// client can see. A turn stops being active just before it is recorded, so
     /// a client that saw it end must not be told that nothing was added.
     fn settle_history(&self) {
-        settle(
+        settle_with_condvar(
+            &self.settle_gate,
             || matches!(self.session.try_lock(), Err(TryLockError::WouldBlock)),
             || self.interaction.is_active(),
             SETTLE_LIMIT,
@@ -280,75 +340,51 @@ impl Owner {
         replay_page_json(&turns, total_remaining, cursor, rich, limit)
     }
 
-    fn handle(&self, request: Request) -> Result<Value> {
-        match request {
-            Request::Discover => Ok(self.discovery.clone()),
-            Request::Replay {
-                cursor,
-                rich,
-                limit,
-            } => {
-                let raw = self.handle_replay(cursor, rich, limit)?;
-                let mut envelope: Value = serde_json::from_slice(&raw)?;
-                Ok(envelope["result"].take())
-            }
-            Request::Submit { text, attachments } => {
-                let _submission = self
-                    .submission
-                    .try_lock()
-                    .map_err(|_| "Rat owner is busy")?;
-                let mut session = self.session.lock().unwrap();
-                // The agent can exit between turns. Bring it back before the
-                // prompt is journaled: a prompt recorded but never sent would
-                // leave the session unresolved and impossible to resume.
-                if !session.agent().is_alive() {
-                    session.restore_agent().map_err(|error| match error {
-                        Failure::UnresolvedTurn => error.to_string(),
-                        _ => AGENT_LOST.to_owned(),
-                    })?;
-                }
-                let blocks = session.agent().prepare(&text, attachments)?;
-                let prompt: Vec<_> = blocks
-                    .iter()
-                    .filter(|block| {
-                        !matches!(
-                            block,
-                            agent_client_protocol::v1::schema::ContentBlock::Text(_)
-                        )
-                    })
-                    .collect();
-                let prompt = serde_json::to_value(prompt)?;
-                let sent = session.submit_with(&text, |agent, id| {
-                    let (reply, response) = agent.send(id, blocks)?;
-                    Ok((
-                        reply,
-                        Some(json!({"prompt":prompt, "reply":response}).to_string()),
-                    ))
-                });
-                // A cancelled turn is an error here, yet it is recorded.
-                let mut history = self.history.lock().unwrap();
-                let recorded = history.len();
-                history.extend_from_slice(session.replay(recorded).unwrap_or_default());
-                sent?;
-                Ok(json!({"cursor": history.len()}))
-            }
-            Request::Events { turn_id, cursor } => {
-                Ok(self.interaction.snapshot(turn_id.as_deref(), cursor)?)
-            }
-            Request::SelectPermission {
-                turn_id,
-                permission_id,
-                option_id,
-            } => {
-                self.interaction
-                    .select(&turn_id, permission_id, &option_id)?;
-                Ok(json!({"queued": true}))
-            }
-            Request::Stop { turn_id } => {
-                self.interaction.stop(&turn_id)?;
-                Ok(json!({"queued": true}))
-            }
+    fn handle_submit(&self, text: String, attachments: Vec<Attachment>) -> Result<usize> {
+        let _submission = self
+            .submission
+            .try_lock()
+            .map_err(|_| "Rat owner is busy")?;
+        // Declared before `session` so Rust drops `session` first, then notifies
+        // any waiting `settle_history` readers with the session lock already free.
+        let _notify = SettleNotifier(&self.settle_gate);
+        let mut session = self.session.lock().unwrap();
+        // The agent can exit between turns. Bring it back before the
+        // prompt is journaled: a prompt recorded but never sent would
+        // leave the session unresolved and impossible to resume.
+        if !session.agent().is_alive() {
+            session.restore_agent().map_err(|error| match error {
+                Failure::UnresolvedTurn => error.to_string(),
+                _ => AGENT_LOST.to_owned(),
+            })?;
         }
+        let blocks = session.agent().prepare(&text, attachments)?;
+        let prompt_json = {
+            let prompt: Vec<_> = blocks
+                .iter()
+                .filter(|block| {
+                    !matches!(
+                        block,
+                        agent_client_protocol::v1::schema::ContentBlock::Text(_)
+                    )
+                })
+                .collect();
+            serde_json::to_vec(&prompt)?
+        };
+        let sent = session.submit_with(&text, |agent, id| {
+            let (reply, response) = agent.send(id, blocks)?;
+            let rich =
+                serialize_rich_turn(&prompt_json, &response).map_err(|_| Failure::AgentFailed)?;
+            Ok((reply, Some(rich)))
+        });
+        // A cancelled turn is an error here, yet it is recorded.
+        let mut history = self.history.lock().unwrap();
+        let recorded = history.len();
+        history.extend_from_slice(session.replay(recorded).unwrap_or_default());
+        let cursor = history.len();
+        drop(history);
+        sent?;
+        Ok(cursor)
     }
 }
 
@@ -451,10 +487,19 @@ fn serve(directory: &Path, mode: ServeMode) -> Result<()> {
             let _ = fs::remove_file(directory.join("launch.json"));
         }
     })?;
+    let discovery_reply = serde_json::to_vec(&json!({
+        "result": {
+            "version": 1,
+            "rex": location,
+            "acp_session_id": session.binding().1,
+            "prompt_capabilities": session.agent().capabilities(),
+        }
+    }))?;
     let owner = Arc::new(Owner {
-        discovery: json!({"version":1, "rex":location, "acp_session_id":session.binding().1, "prompt_capabilities":session.agent().capabilities()}),
+        discovery_reply,
         history: Mutex::new(session.replay(0).unwrap_or_default().to_vec()),
         session: Mutex::new(session),
+        settle_gate: (Mutex::new(0), Condvar::new()),
         submission: Mutex::new(()),
         interaction,
     });
@@ -498,28 +543,56 @@ impl Drop for ClientPermit {
     }
 }
 
+fn write_error(writer: &mut impl Write, message: &str) -> Result<()> {
+    writer.write_all(br#"{"error":"#)?;
+    serde_json::to_writer(&mut *writer, message)?;
+    writer.write_all(b"}")?;
+    Ok(())
+}
+
 fn respond(mut stream: UnixStream, owner: &Owner) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let request_res = read_request(&mut stream);
     let mut writer = BufWriter::with_capacity(64 * 1024, &stream);
     match request_res {
+        Ok(Request::Discover) => {
+            writer.write_all(&owner.discovery_reply)?;
+        }
         Ok(Request::Replay {
             cursor,
             rich,
             limit,
         }) => match owner.handle_replay(cursor, rich, limit) {
             Ok(raw_reply) => writer.write_all(&raw_reply)?,
-            Err(error) => serde_json::to_writer(&mut writer, &json!({"error": error.to_string()}))?,
+            Err(error) => write_error(&mut writer, &error.to_string())?,
         },
-        Ok(request) => {
-            let reply = match owner.handle(request) {
-                Ok(result) => json!({"result": result}),
-                Err(error) => json!({"error": error.to_string()}),
-            };
-            serde_json::to_writer(&mut writer, &reply)?;
+        Ok(Request::Events { turn_id, cursor }) => {
+            match owner.interaction.snapshot_json(turn_id.as_deref(), cursor) {
+                Ok(raw_reply) => writer.write_all(&raw_reply)?,
+                Err(error) => write_error(&mut writer, error)?,
+            }
         }
+        Ok(Request::Submit { text, attachments }) => match owner.handle_submit(text, attachments) {
+            Ok(cursor) => write!(writer, r#"{{"result":{{"cursor":{cursor}}}}}"#)?,
+            Err(error) => write_error(&mut writer, &error.to_string())?,
+        },
+        Ok(Request::SelectPermission {
+            turn_id,
+            permission_id,
+            option_id,
+        }) => match owner
+            .interaction
+            .select(&turn_id, permission_id, &option_id)
+        {
+            Ok(()) => writer.write_all(br#"{"result":{"queued":true}}"#)?,
+            Err(error) => write_error(&mut writer, error)?,
+        },
+        Ok(Request::Stop { turn_id }) => match owner.interaction.stop(&turn_id) {
+            Ok(()) => writer.write_all(br#"{"result":{"queued":true}}"#)?,
+            Err(error) => write_error(&mut writer, error)?,
+        },
         Err(error) => {
-            serde_json::to_writer(&mut writer, &json!({"error": error.to_string()}))?;
+            write_error(&mut writer, &error.to_string())?;
         }
     }
     writer.flush()?;
@@ -882,5 +955,50 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         assert!(read_request(&mut server).is_err());
+    }
+
+    #[test]
+    fn settle_with_condvar_wakes_immediately_on_notify_and_respects_deadline() {
+        use std::sync::atomic::AtomicBool;
+
+        let gate = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let busy = Arc::new(AtomicBool::new(true));
+
+        let gate_worker = gate.clone();
+        let busy_worker = busy.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            busy_worker.store(false, Ordering::Release);
+            let _notify = SettleNotifier(&gate_worker);
+        });
+
+        let started = Instant::now();
+        settle_with_condvar(
+            &gate,
+            || busy.load(Ordering::Acquire),
+            || false,
+            Duration::from_secs(2),
+        );
+        handle.join().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        // Still bounds wait cleanly if busy never clears.
+        let started = Instant::now();
+        settle_with_condvar(&gate, || true, || false, Duration::from_millis(25));
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn serialize_rich_turn_and_write_error_produce_valid_json() {
+        let reply = vec![json!({"source": "assistant", "content": {"type": "text", "text": "ok"}})];
+        let encoded = serialize_rich_turn(b"[]", &reply).unwrap();
+        let parsed: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed, json!({"prompt": [], "reply": reply}));
+
+        let mut err_buf = Vec::new();
+        write_error(&mut err_buf, "boom \"quoted\"").unwrap();
+        let parsed_err: Value = serde_json::from_slice(&err_buf).unwrap();
+        assert_eq!(parsed_err, json!({"error": "boom \"quoted\""}));
     }
 }
