@@ -818,3 +818,77 @@ local f = io.open(chosen_new_state .. "/journal", "rb")
 assert(f == nil, "fresh_state_dir collided with an existing journal: " .. tostring(chosen_new_state))
 LUA
 echo "PASS: fresh_state_dir collision avoidance and saved journal reopen"
+
+# Test 9: Lazy `ps` process table, deduplicated `session.view`, and remote `ssh = true` mirror `--server`
+HOME="$scratch/home" XDG_DATA_HOME="$scratch/home/.local/share" REPO_ROOT="$repo_root" TEST_TMP="$scratch" PATH="$scratch/path_bin:$PATH" "$lua_bin" - <<'LUA'
+local repo = assert(os.getenv("REPO_ROOT"))
+local tmp = assert(os.getenv("TEST_TMP"))
+local fake_bin = tmp .. "/path_bin"
+local xdg_data = assert(os.getenv("XDG_DATA_HOME"))
+
+local actions = {}
+local calls = {}
+local ps_calls = 0
+local view_calls = 0
+
+_G.rex = {
+  action = function(def) actions[def.name] = def end,
+  exec = function(argv)
+    if argv[1] == "ps" then
+      ps_calls = ps_calls + 1
+      return { stdout = "100 1 login\n200 100 agy\n", status = 0 }, nil
+    end
+    return { stdout = "", status = 0 }, nil
+  end,
+  call = function(method, params)
+    calls[#calls + 1] = { method = method, params = params }
+    if method == "session.view" then
+      view_calls = view_calls + 1
+      return {
+        windows = {
+          {
+            window_id = "win:remote-1",
+            label = "Remote Work",
+            layout = { block = { id = "block:remote-oc" } },
+          },
+        },
+      }, nil
+    elseif method == "session.list" then
+      return { sessions = { { session_id = "sess-r1", label = "Remote" } } }, nil
+    elseif method == "block.method" then
+      if params.method == "size" then
+        return { columns = 120, owner = "client:desk" }, nil
+      end
+      return { foreground = { pid = 500, name = "opencode" }, cwd = "/srv/repo" }, nil
+    end
+    return { ok = true }, nil
+  end,
+  ui = {
+    pick = function()
+      return { id = "pane:sess-r1:block:remote-oc" }
+    end,
+  },
+}
+
+local register = dofile(repo .. "/rex/rat_pane.lua")
+register({ bin = fake_bin .. "/rat-chat", owner = fake_bin .. "/rat-rex-owner", ssh = true })
+
+-- 9a: Direct foreground match (`opencode`) on remote pane skips `ps` and forwards `--server`
+actions.rex_chat.run({ session_id = "sess-r1", block_id = "block:remote-oc", server = "hetzner-1" }, {})
+assert(ps_calls == 0, "expected 0 ps spawns on direct foreground match, got " .. tostring(ps_calls))
+local mirror_cmd = calls[#calls].params.layout.block.options.command
+local saw_server = false
+for i, part in ipairs(mirror_cmd) do
+  if part == "--server" and mirror_cmd[i + 1] == "hetzner-1" then
+    saw_server = true
+  end
+end
+assert(saw_server, "expected --server hetzner-1 in remote mirror command")
+
+-- 9b: Picker discovery + window_id resolution reuses cached `session.view` (1 RPC instead of 2)
+view_calls = 0
+actions.rex_chat.run({ session_id = "sess-r1", block_id = "block:remote-oc", server = "hetzner-1" }, { pick = true })
+assert(view_calls == 1, "expected 1 deduplicated session.view RPC, got " .. tostring(view_calls))
+assert(ps_calls == 0, "expected 0 ps spawns when all panes matched foreground directly, got " .. tostring(ps_calls))
+LUA
+echo "PASS: lazy ps snapshot, deduplicated session.view, and remote mirror --server"

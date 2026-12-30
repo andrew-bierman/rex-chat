@@ -20,6 +20,13 @@ export interface MirrorTransport {
   readTranscript(): Promise<MirrorTranscript | null>;
 }
 
+export type MirrorProcessRunner = (
+  bin: string,
+  args: string[],
+  stdinData?: string,
+  timeoutMs?: number,
+) => Promise<string>;
+
 function buildMirrorPath(existingPath = process.env.PATH ?? ""): string {
   const home = os.homedir();
   const extraDirs = [
@@ -129,20 +136,34 @@ function runProcess(
 export interface RexTerminalMirrorOptions {
   sessionId: string;
   blockId: string;
+  server?: string;
   agent?: string;
   cwd?: string;
+  titleTtlMs?: number;
+  exec?: MirrorProcessRunner;
 }
 
 export class RexTerminalMirrorTransport implements MirrorTransport {
   private readonly sessionId: string;
   private readonly blockId: string;
+  private readonly server?: string;
   private readonly agent?: string;
+  private readonly titleTtlMs: number;
+  private readonly exec: MirrorProcessRunner;
   private cachedRexBin: string | null = null;
+  private cachedTitle: { value: string; expiresAt: number } | null = null;
 
   constructor(options: RexTerminalMirrorOptions) {
     this.sessionId = options.sessionId;
     this.blockId = options.blockId;
+    this.server = options.server?.trim() || undefined;
     this.agent = options.agent;
+    this.titleTtlMs = options.titleTtlMs ?? 5_000;
+    this.exec = options.exec ?? runProcess;
+  }
+
+  private rexArgs(subArgs: string[]): string[] {
+    return this.server ? ["-S", this.server, ...subArgs] : subArgs;
   }
 
   private rexBin(): string {
@@ -180,15 +201,15 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
       block_id: this.blockId,
       event: { type: "paste", payload: { text } },
     });
-    await runProcess(this.rexBin(), ["api", "call", "--session", this.sessionId, "block.event", "-"], body);
+    await this.exec(this.rexBin(), this.rexArgs(["api", "call", "--session", this.sessionId, "block.event", "-"]), body);
   }
 
   public async pressEnter(): Promise<void> {
-    await runProcess(this.rexBin(), ["send-key", "-s", this.sessionId, "-b", this.blockId, "enter"]);
+    await this.exec(this.rexBin(), this.rexArgs(["send-key", "-s", this.sessionId, "-b", this.blockId, "enter"]));
   }
 
   public async sendInterrupt(): Promise<void> {
-    await runProcess(this.rexBin(), ["send-key", "-s", this.sessionId, "-b", this.blockId, "ctrl+c"]);
+    await this.exec(this.rexBin(), this.rexArgs(["send-key", "-s", this.sessionId, "-b", this.blockId, "ctrl+c"]));
   }
 
   public async focusTarget(): Promise<void> {
@@ -196,22 +217,18 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
       session_id: this.sessionId,
       block_id: this.blockId,
     });
-    await runProcess(
+    await this.exec(
       this.rexBin(),
-      ["api", "call", "--session", this.sessionId, "session.focus_block", "-"],
+      this.rexArgs(["api", "call", "--session", this.sessionId, "session.focus_block", "-"]),
       body,
     );
   }
 
   public async readTranscript(): Promise<MirrorTranscript | null> {
     const rex = this.rexBin();
-    const titleBody = JSON.stringify({
-      session_id: this.sessionId,
-      block_id: this.blockId,
-      flavor: "com.superlogical.terminal",
-      method: "title",
-      params: {},
-    });
+    const now = Date.now();
+    const useCachedTitle = this.cachedTitle !== null && now < this.cachedTitle.expiresAt;
+
     const statusBody = JSON.stringify({
       session_id: this.sessionId,
       block_id: this.blockId,
@@ -220,28 +237,35 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
       params: {},
     });
 
+    const capturePromise = this.exec(
+      rex,
+      this.rexArgs(["capture", "-s", this.sessionId, "-b", this.blockId, "--trim", "--unwrap"]),
+    );
+    const statusPromise = this.exec(
+      rex,
+      this.rexArgs(["api", "call", "--session", this.sessionId, "block.method", "-"]),
+      statusBody,
+      2000,
+    );
+    const titlePromise = useCachedTitle
+      ? Promise.resolve(null)
+      : this.exec(
+          rex,
+          this.rexArgs(["api", "call", "--session", this.sessionId, "block.method", "-"]),
+          JSON.stringify({
+            session_id: this.sessionId,
+            block_id: this.blockId,
+            flavor: "com.superlogical.terminal",
+            method: "title",
+            params: {},
+          }),
+          2000,
+        );
+
     const [captureRes, titleRes, statusRes] = await Promise.allSettled([
-      runProcess(rex, [
-        "capture",
-        "-s",
-        this.sessionId,
-        "-b",
-        this.blockId,
-        "--trim",
-        "--unwrap",
-      ]),
-      runProcess(
-        rex,
-        ["api", "call", "--session", this.sessionId, "block.method", "-"],
-        titleBody,
-        2000,
-      ),
-      runProcess(
-        rex,
-        ["api", "call", "--session", this.sessionId, "block.method", "-"],
-        statusBody,
-        2000,
-      ),
+      capturePromise,
+      titlePromise,
+      statusPromise,
     ]);
 
     if (captureRes.status !== "fulfilled") {
@@ -249,8 +273,10 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
     }
     const captured = captureRes.value;
 
-    let title = this.agent ? `${this.agent} · ${this.blockId}` : this.blockId;
-    if (titleRes.status === "fulfilled") {
+    let title = useCachedTitle
+      ? this.cachedTitle!.value
+      : (this.agent ? `${this.agent} · ${this.blockId}` : this.blockId);
+    if (!useCachedTitle && titleRes.status === "fulfilled" && titleRes.value !== null) {
       try {
         const parsedTitle = JSON.parse(titleRes.value) as { title?: unknown };
         if (typeof parsedTitle.title === "string" && parsedTitle.title.trim()) {
@@ -258,6 +284,9 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
         }
       } catch {
         // Ignore title parse failures
+      }
+      if (this.titleTtlMs > 0) {
+        this.cachedTitle = { value: title, expiresAt: Date.now() + this.titleTtlMs };
       }
     }
 
@@ -269,7 +298,7 @@ export class RexTerminalMirrorTransport implements MirrorTransport {
           busy = parsedStatus.statuses.some(
             (s) =>
               typeof s?.status === "string" &&
-              /working|running|busy|thinking/i.test(s.status),
+              /working|running|busy|thinking|streaming|generating/i.test(s.status),
           );
         }
       } catch {
