@@ -362,10 +362,10 @@ The Lua plugin consists of `init.lua` and the core files under `rex/` (plus one 
 - **`init.lua`**: Dual entrypoint for Amber (`amber.setup`) and direct `dofile()`. Prepends `<repo>/rex/?.lua` and `<repo>/rex/?/init.lua` to `package.path`, loads `rat`, and calls `M.setup{}` automatically when executed with `rex.args ~= nil`.
 - **`rex/rex-chat.lua`**: Amber entrypoint matching the repository name (`andrew-bierman/rex-chat`) so Amber does not require `main = "rat"`; delegates via `loadfile` to `rex/rat.lua`.
 - **`rex/rat.lua`**: Exposes `M.setup(opts, _context)`, which loads and invokes the factory function in `rex/rat_pane.lua`.
-- **`rex/rat_pane.lua`**: Core plugin implementation registering Rex actions, binary/agent resolution, cross-session pane/session discovery, responsive panel/split placement, and launch routing.
+- **`rex/rat_pane.lua`**: Core plugin implementation registering Rex actions and launch routing. It loads its submodules from `rex/rat_pane/`: `paths.lua` (binary and state directory resolution), `agents.lua` (agent registry), `discovery.lua` (process tree and cross-session discovery) and `placement.lua` (panel/split placement).
 - **`rex/rat_terminal_app.lua`**: Optional separate adapter registering `rat_terminal_app_new` and `rat_terminal_app_reopen` for the native SwiftUI terminal-app presenter (`Rat terminal-app-launch`).
 
-### 5.2 Internal Subsystems in `rex/rat_pane.lua`
+### 5.2 Internal Subsystems in `rex/rat_pane.lua` and `rex/rat_pane/`
 
 ```mermaid
 flowchart TD
