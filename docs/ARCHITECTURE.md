@@ -187,7 +187,9 @@ Both the single-session ACP bridge (`server.ts`) and `rat-service` (`service.ts`
   - Caches `meta.json` by `mtimeMs`/`size`, prunes deleted directories and disposes their controllers, skips IDs currently in `creating`, and emits offline `SessionSummary` entries for saved sessions without a live socket.
   - A background timer (`hostPollMs = 1_000 ms`) refreshes sessions whenever at least one client is listening on `/v1/events`.
 - **`service-spawner.ts`**: Handles `POST /v1/sessions` by creating a `chat-<uuid8>` state directory (`0700`), writing `meta.json`, spawning detached `rat-rex-owner <stateDir> create <preset.command...>`, and racing `owner.discover()` (50 ms polling) against child `error`/`exit` up to `ownerStartTimeoutMs` (30s). On failure, kills the child, disposes the controller, and removes `stateDir` so no orphan session remains.
-- **`service-sse.ts`**: Implements `serveHostEvents` (`/v1/events`) and `serveSessionEvents` (`/v1/sessions/:id/events`) with keepalives, backpressure drops, and token-rotation eviction.
+- **`service-sse.ts`**: Implements `serveHostEvents` (`/v1/events`) and `serveSessionEvents` (`/v1/sessions/:id/events`) with keepalives, backpressure handling, and token-rotation eviction.
+- **`host-event-log.ts`**: Holds the last 1,024 host events. Each `/v1/events` stream keeps only a position in it, so a full client queue delays events instead of losing them, and `Last-Event-ID` resumes after a disconnect.
+- **`state-delta.ts`**: Encodes `/v1/sessions/:id/events?delta=1` frames relative to the previous frame, with history ids that survive a service restart.
 - **`demo-session.ts`**: Provides `DEMO_PRESETS` and `DemoSessionController` for `--demo` mode (deterministic synthetic streaming, tool approvals, and cancellation with no Rex or ACP dependencies).
 
 ---
@@ -338,12 +340,13 @@ To avoid resending the entire conversation transcript on every streamed token or
 Two layers prevent unbounded memory growth under slow clients or high-volume agent streams:
 
 1. **HTTP SSE Backpressure (`canPushSnapshot` in `packages/rat-chat/src/http.ts`)**:
-   - Before every `controller.enqueue(...)` (across bridge SSE, host SSE, and session SSE), the server checks:
+   - Before every `controller.enqueue(...)` of a snapshot (bridge SSE and session SSE), the server checks:
      ```ts
      controller.desiredSize === null || controller.desiredSize > 0
      ```
    - When a client stops draining its socket and the stream queue fills (`desiredSize <= 0`), the push is skipped rather than queueing snapshots in memory.
    - Because `lastSig` and the delta formatter's `sentHistoryLen` / `sentTurnKey` advance **only** when a frame is enqueued, skipping a frame never loses turns—the next poll after backpressure clears sends the full delta up to the latest snapshot.
+   - Host events are not snapshots, so skipping one would lose it. A `/v1/events` stream with a full queue keeps its position in `HostEventLog` and sends everything after it once `pull` reports room.
    - Stream teardown (`req.signal` `"abort"` and `ReadableStream.cancel()`) clears poll/keepalive timers, unsubscribes controller listeners, and resolves any pending wakeup promise.
 
 2. **Owner Live-Turn Ring Buffer (`rust/rat-core/src/wire/interaction.rs`)**:
@@ -424,7 +427,7 @@ flowchart TD
 | Owner IPC & session controller | `packages/rat-chat/src/owner.ts`, `session-controller.ts`, `attachments.ts` |
 | Loopback HTTP/SSE bridge | `packages/rat-chat/src/server.ts`, `http.ts` |
 | Live TUI mirror | `packages/rat-chat/src/tui-mirror.ts`, `mirror-transport.ts`, `mirror-parser.ts` |
-| Multi-session `rat-service` | `packages/rat-chat/src/service-cli.ts`, `service.ts`, `service-auth.ts`, `service-presets.ts`, `service-scanner.ts`, `service-spawner.ts`, `service-sse.ts`, `service-types.ts`, `demo-session.ts` |
+| Multi-session `rat-service` | `packages/rat-chat/src/service-cli.ts`, `service.ts`, `service-auth.ts`, `service-presets.ts`, `service-scanner.ts`, `service-spawner.ts`, `service-sse.ts`, `host-event-log.ts`, `state-delta.ts`, `service-types.ts`, `demo-session.ts` |
 | Web frontend & delta merge | `packages/rat-chat-web/src/api/client.ts`, `api/types.ts`, `api/attachments.ts`, `components/chat-state.ts`, `App.tsx` |
 | Rust ACP owner | `rust/rat-core/src/bin/rat-rex-owner.rs`, `rust/rat-core/src/wire.rs`, `wire/interaction.rs`, `wire/content.rs`, `rust/rat-core/src/lib.rs` |
 | Rex Lua plugin | `init.lua`, `rex/rat.lua`, `rex/rex-chat.lua`, `rex/rat_pane.lua`, `rex/rat_terminal_app.lua` |

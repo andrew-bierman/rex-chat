@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { expandHome } from "./attachments";
 import { DEMO_PRESETS, DemoSessionController, createDemoSessions } from "./demo-session";
+import { HostEventLog } from "./host-event-log";
 import { jsonResponse, parseRequestUrl, readJsonBody } from "./http";
 import { OwnerClient, RICH_REQUEST_LIMIT } from "./owner";
 import { authorizeBearer, formatHostUrl, loadOrCreateServiceConfig, watchServiceToken } from "./service-auth";
@@ -103,17 +104,11 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
 
   const controllers = new Map<string, SessionController>();
   const creating = new Set<string>();
-  const hostSseListeners = new Set<(event: HostSseEvent) => void>();
+  const hostEvents = new HostEventLog();
   let demoCreatedSeq = 0;
 
   function broadcastHostEvent(event: HostSseEvent): void {
-    for (const listener of hostSseListeners) {
-      try {
-        listener(event);
-      } catch {
-        // ignore closed listener
-      }
-    }
+    hostEvents.append(event);
   }
 
   if (demo) {
@@ -310,7 +305,13 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       }
 
       if (pathname === "/v1/events" && req.method === "GET") {
-        return serveHostEvents({ req, hostSseListeners, currentToken, keepaliveMs });
+        return serveHostEvents({
+          req,
+          log: hostEvents,
+          listSessions: refreshSessions,
+          currentToken,
+          keepaliveMs,
+        });
       }
 
       const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/(state|events|send|permission|stop)$/);
@@ -355,6 +356,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
             keepaliveMs,
             activePollMs,
             idlePollMs,
+            delta: url.searchParams.get("delta") === "1",
           });
         }
 
@@ -406,7 +408,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
   // Controllers only move when something syncs them. A client that watches just
   // the host stream would otherwise never hear that a session needs permission.
   const hostPollTimer = setInterval(() => {
-    if (!demo && hostSseListeners.size > 0) void refreshSessions().catch(() => {});
+    if (!demo && hostEvents.listenerCount > 0) void refreshSessions().catch(() => {});
   }, hostPollMs);
 
   if (!demo) {
@@ -426,7 +428,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         ctrl.dispose();
       }
       controllers.clear();
-      hostSseListeners.clear();
+      hostEvents.clear();
       clearInterval(hostPollTimer);
       server.stop(closeActiveConnections);
     },
