@@ -6,6 +6,7 @@ import type {
   RichEntry,
   ToolContent,
 } from "../api/types";
+import { reuseEqualItems } from "./turn-identity";
 
 export interface LiveToolItem {
   tool_call_id: string;
@@ -42,7 +43,12 @@ export function mergeChatState(
   if (historyFrom <= nextCompleted.length) {
     // The incoming turns are authoritative, not just longer: a mirrored
     // terminal revises its last reply as it grows and drops turns that scroll off.
-    nextCompleted.splice(historyFrom, Infinity, ...incoming.history);
+    const previousTail = nextCompleted.slice(historyFrom);
+    nextCompleted.splice(
+      historyFrom,
+      Infinity,
+      ...reuseEqualItems(previousTail, incoming.history),
+    );
   }
 
   let nextTurn = incoming.turn;

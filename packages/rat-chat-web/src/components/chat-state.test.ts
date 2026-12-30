@@ -181,6 +181,18 @@ describe("permission & UI state gating", () => {
 describe("mergeChatState history", () => {
   const turn = (n: number) => ({ prompt: `p${n}`, reply: `r${n}` });
 
+  it("keeps object identity for unchanged turns when history is resent", () => {
+    const prior = [turn(0), turn(1)];
+    const merged = mergeChatState(
+      null,
+      makeState({ history_from: 0, history: [turn(0), turn(1), turn(2)] }),
+      prior,
+    );
+    expect(merged?.completedTurns[0]).toBe(prior[0]);
+    expect(merged?.completedTurns[1]).toBe(prior[1]);
+    expect(merged?.completedTurns).toHaveLength(3);
+  });
+
   it("appends only the turns it has not seen when history_from overlaps", () => {
     const merged = mergeChatState(
       makeState({ revision: 1 }),
