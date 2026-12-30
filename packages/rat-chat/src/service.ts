@@ -8,6 +8,7 @@ import { HostEventLog } from "./host-event-log";
 import { jsonResponse, parseRequestUrl, readJsonBody } from "./http";
 import { OwnerClient, RICH_REQUEST_LIMIT } from "./owner";
 import { authorizeBearer, formatHostUrl, loadOrCreateServiceConfig, watchServiceToken } from "./service-auth";
+import { withCompression } from "./service-compress";
 import { createHistoryRoutes } from "./service-history";
 import { discoverHostPresets, toPublicPresets } from "./service-presets";
 import { createSessionResumer } from "./service-resume";
@@ -277,7 +278,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     maxRequestBodySize: RICH_REQUEST_LIMIT,
     development: false,
     error: () => jsonResponse(500, { error: "Internal error." }),
-    async fetch(req) {
+    fetch: withCompression(async (req) => {
       const url = parseRequestUrl(req);
       if (!url) return jsonResponse(400, { error: "Malformed request URL or Host header." });
       const pathname = url.pathname;
@@ -421,7 +422,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
       }
 
       return jsonResponse(404, { error: "Not found." });
-    },
+    }),
   });
 
   const actualPort = server.port ?? 0;
