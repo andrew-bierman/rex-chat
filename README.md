@@ -11,7 +11,7 @@ The macOS desktop bundle is named `Rat.app`, the standalone Rust ACP owner binar
 Building from source requires [rustup](https://rustup.rs) (`rust-toolchain.toml` pins Rust 1.96.1, so no default toolchain is needed), Bun, Rex, and an ACP or TUI coding agent (`agy`, `claude`, `codex`, `opencode`, `pi`, `copilot`, etc.):
 
 ```sh
-./scripts/install-local.sh
+PREFIX="$HOME/.local/bin" ./scripts/install-local.sh
 ```
 
 This builds `rat-rex-owner`, `rat-chat-web`, `rat-chat`, and `rat-service`, installs `rat-rex-owner`, `rat-chat`, `rex-chat` (symlink), and `pixel-app.cjs` into `~/.local/bin`, and bootstraps the PixelGUI runtime into `~/.local/share/rex-pixel`.
