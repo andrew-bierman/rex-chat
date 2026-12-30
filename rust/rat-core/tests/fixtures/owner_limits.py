@@ -35,15 +35,20 @@ class Owner:
         rex = root / "rex"
         rex.write_text(FAKE_REX)
         rex.chmod(0o700)
-        env = {
+        self.root = root
+        self.binary = binary
+        self.env = {
             "PATH": f"{root}:{os.environ['PATH']}", "HOME": str(root), "TMPDIR": str(root),
             "REX_SERVER": f"unix://{root}/rex.sock", "REX_BLOCK": "block:fixture",
         }
+        self.start("create", sys.executable, str(AGENT))
+
+    def start(self, *command, **env):
         # Python ignores SIGXFSZ. Passing that on makes a write past RLIMIT_FSIZE
         # fail part way with an error, the way a full disk does.
         self.process = subprocess.Popen(
-            [binary, str(self.directory), "create", sys.executable, str(AGENT)],
-            env=env, cwd=root, restore_signals=False,
+            [self.binary, str(self.directory), *command],
+            env={**self.env, **env}, cwd=self.root, restore_signals=False,
         )
 
     def connect(self):
@@ -161,7 +166,50 @@ def full_disk_does_not_lose_the_chat(owner):
     assert owner.call("submit", text="after") == {"result": {"cursor": 2}}
 
 
-CHECKS = [long_reply, history_during_a_turn, busy_owner_explains_itself]
+def agent_exit_does_not_lose_the_chat(owner):
+    """An agent that dies during a turn ends that turn, not the chat."""
+    assert owner.call("submit", text="EXIT_DURING_REPLY") == {"result": {"cursor": 1}}
+    turn = owner.turn()
+    assert not turn["active"] and turn["error"] == "The agent stopped before finishing", turn
+    assert owner.call("submit", text="still there") == {"result": {"cursor": 2}}
+    died, after = owner.call("replay", cursor=0)["result"]["turns"]
+    assert died["reply"].startswith("HALF_DONE\n\n[The agent stopped before"), died
+    assert after["reply"].endswith("still there"), after
+
+
+def silent_agent_does_not_lose_the_chat(owner):
+    """An agent past its idle limit is replaced, and the next prompt gets an answer."""
+    owner.process.terminate()
+    owner.process.wait(10)
+    owner.start("resume", RAT_TURN_IDLE_SECS="1")
+    until(owner.ready)
+    assert owner.call("submit", text="HANG") == {"result": {"cursor": 1}}
+    assert owner.call("submit", text="still there") == {"result": {"cursor": 2}}
+    silent = owner.call("replay", cursor=0)["result"]["turns"][0]
+    assert silent["reply"].startswith("HANGING\n\n[The agent stopped responding"), silent
+
+
+def killed_owner_can_be_resumed(owner):
+    """A chat whose owner was killed during a turn resumes without sending the prompt again."""
+    assert "result" in owner.call("submit", text="before")
+    stream = owner.send("submit", text="HANG")
+    until(lambda: (t := owner.turn()) and t["active"] and t["events"])
+    owner.process.kill()
+    owner.process.wait(10)
+    stream.close()
+    owner.start("resume")
+    until(owner.ready)
+    assert owner.turn() is None, "the prompt was sent again"
+    before, killed = owner.call("replay", cursor=0)["result"]["turns"]
+    assert before["prompt"] == "before" and killed["prompt"] == "HANG"
+    assert killed["reply"].startswith("[This turn was interrupted"), killed
+    assert owner.call("submit", text="after") == {"result": {"cursor": 3}}
+
+
+CHECKS = [
+    long_reply, history_during_a_turn, busy_owner_explains_itself,
+    agent_exit_does_not_lose_the_chat, silent_agent_does_not_lose_the_chat, killed_owner_can_be_resumed,
+]
 if hasattr(resource, "prlimit"):  # Linux
     CHECKS += [survives_no_free_descriptors, full_disk_does_not_lose_the_chat]
 

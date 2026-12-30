@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rat_core::{Acp, Failure, PromptReply, RexOrigin, Session};
+use rat_core::{Acp, Failure, PromptReply, RexOrigin, Session, INTERRUPTED_REPLY};
 
 const RLIMIT_FSIZE: i32 = 1;
 const SIGXFSZ: i32 = 25;
@@ -108,10 +108,11 @@ fn a_partly_written_reply_leaves_a_pending_prompt_not_a_corrupt_journal() {
     ));
     drop(owner);
 
-    // Unresolved, which the owner reports clearly, rather than an invalid journal.
-    let reopened = Session::reopen(&path, origin, Fake)
-        .err()
-        .expect("pending prompt");
-    assert!(matches!(reopened, Failure::UnresolvedTurn), "{reopened:?}");
+    // Reopening closes the pending prompt, and the chat goes on.
+    let mut reopened = Session::reopen(&path, origin, Fake).unwrap();
+    assert_eq!(reopened.replay(0).unwrap()[1].prompt, "two");
+    assert_eq!(reopened.replay(0).unwrap()[1].reply, INTERRUPTED_REPLY);
+    reopened.submit("three").unwrap();
+    assert_eq!(reopened.replay(0).unwrap().len(), 3);
     fs::remove_dir_all(&dir).unwrap();
 }

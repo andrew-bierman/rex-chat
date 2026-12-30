@@ -157,6 +157,11 @@ def handle_prompt(req_id, params: dict) -> None:
         time.sleep(0.3)
         os._exit(0)
 
+    if "EXIT_DURING_REPLY" in text:
+        update("agent_message_chunk", content={"type": "text", "text": "HALF_DONE"})
+        time.sleep(0.3)
+        os._exit(1)
+
     if "HANG" in text:
         update("agent_message_chunk", content={"type": "text", "text": "HANGING"})
         cancel_event.wait(60)

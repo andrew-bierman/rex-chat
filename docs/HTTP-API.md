@@ -200,7 +200,7 @@ The response waits until the agent is ready, up to 30 seconds. If the owner is a
 | `409` | The session was never saved, so there is nothing to resume. |
 | `503` | The owner did not start, or it is running but does not answer. `error` gives the reason, and the session is kept. |
 
-The owner refuses to resume a session whose last prompt has no recorded outcome ("Previous prompt outcome is unknown"), and one that belongs to another Rex session ("Rex origin differs from the saved binding"). Its history stays readable.
+If the owner was killed while a turn was running, that turn is kept with the reply `[This turn was interrupted before its reply was saved. …]`. Its message is never sent again, because the agent may have acted on it. The owner refuses to resume a session that belongs to another Rex session ("Rex origin differs from the saved binding"). Its history stays readable.
 
 ---
 
@@ -254,7 +254,7 @@ All per-session endpoints preserve the `ChatStateSnapshot` schema and optimistic
 
 `text` is limited to 64 KiB of UTF-8; longer text is a `400` and nothing is sent.
 
-A turn has no overall time limit. It ends as unconfirmed only when the agent sends nothing for 30 minutes (`RAT_TURN_IDLE_SECS` on the owner overrides this) while no permission request is waiting. An error the agent returns for a prompt is recorded in that turn's `reply` as `[The agent reported an error: …]`, and the session stays usable.
+A turn has no overall time limit. An agent that sends nothing for 30 minutes (`RAT_TURN_IDLE_SECS` on the owner overrides this) while no permission request is waiting is shut down. That turn's `reply` keeps what the agent had said, followed by `[The agent stopped responding, …]`. An agent that exits during a turn leaves `[The agent stopped before finishing this turn. …]`, and an error it returns for a prompt leaves `[The agent reported an error: …]`. The session stays usable in all three cases, and the next message starts the agent again if needed.
 
 `turn.events` always holds the whole reply so far. The owner queues the last 128 events; older reply text arrives as one `assistant_text` event and older tool calls as one `tool_call` each. `dropped` is `true` when older thoughts or other rich content could not be kept. `history` lists the earlier turns even while a turn is running.
 

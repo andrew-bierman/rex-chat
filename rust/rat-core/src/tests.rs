@@ -164,14 +164,94 @@ fn failed_turn_is_visible_and_never_retried_implicitly() {
         Err(Failure::UnresolvedTurn)
     ));
     drop(owner);
-    assert!(matches!(
-        Session::reopen(&path, origin(), fake.clone()),
-        Err(Failure::UnresolvedTurn)
-    ));
+
+    // Reopening closes the turn visibly, without sending its prompt again.
+    let reopened = Session::reopen(&path, origin(), fake.clone()).unwrap();
+    let history = reopened.replay(0).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].prompt, "uncertain");
+    assert_eq!(history[0].reply, INTERRUPTED_REPLY);
     let calls = fake.calls.lock().unwrap();
     assert_eq!(calls.created, 1);
     assert_eq!(calls.prompts, ["uncertain"]);
-    assert!(calls.restores.is_empty());
+    assert_eq!(calls.restores, [ID]);
+}
+
+/// The owner can be killed, or the host lose power, after any byte is written.
+#[test]
+fn a_journal_cut_at_any_byte_reopens_with_every_complete_turn() {
+    let fixture = Fixture::new("cut");
+    let path = fixture.journal();
+    drop(Session::create(&path, origin(), Fake::default()).unwrap());
+    let header = fs::read(&path).unwrap().len();
+    let mut owner = Session::reopen(&path, origin(), Fake::default()).unwrap();
+    owner.submit("one 🍎").unwrap();
+    let first = fs::read(&path).unwrap().len();
+    owner
+        .submit_with("two 🍎", |agent, id| {
+            let reply = agent.prompt(id, "two 🍎")?;
+            Ok((reply, Some(r#"{"reply":["🍎"]}"#.into())))
+        })
+        .unwrap();
+    drop(owner);
+    let whole = fs::read(&path).unwrap();
+
+    for cut in 0..=whole.len() {
+        fs::write(&path, &whole[..cut]).unwrap();
+        let fake = Fake::default();
+        let reopened = Session::reopen(&path, origin(), fake.clone());
+        if cut < header {
+            assert!(matches!(reopened, Err(Failure::InvalidJournal)), "{cut}");
+            continue;
+        }
+        let mut owner = reopened.unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
+        assert!(fake.calls.lock().unwrap().prompts.is_empty());
+        let (start, prompt) = if cut < first {
+            (header, "one 🍎")
+        } else {
+            (first, "two 🍎")
+        };
+        let earlier = usize::from(cut >= first);
+        // A prompt that was cut short had not been sent, so it is not a turn.
+        let interrupted = cut < whole.len() && cut > start + prompt.len();
+        let complete = if cut == whole.len() { 2 } else { earlier };
+        let history = owner.replay(0).unwrap().to_vec();
+        assert_eq!(history.len(), complete + usize::from(interrupted), "{cut}");
+        if interrupted {
+            assert_eq!(history[complete].prompt, prompt);
+            assert_eq!(history[complete].reply, INTERRUPTED_REPLY);
+        }
+
+        // The chat goes on, and what was repaired stays repaired.
+        owner.submit("next").unwrap();
+        let expected = owner.replay(0).unwrap().to_vec();
+        drop(owner);
+        let again = Session::reopen(&path, origin(), Fake::default()).unwrap();
+        assert_eq!(again.replay(0).unwrap(), expected, "{cut}");
+    }
+}
+
+#[test]
+fn an_interrupted_journal_is_untouched_until_the_agent_is_restored() {
+    let fixture = Fixture::new("interrupted-denied");
+    let path = fixture.journal();
+    drop(Session::create(&path, origin(), Fake::default()).unwrap());
+    let mut interrupted = fs::read(&path).unwrap();
+    interrupted.extend_from_slice(b"pending\0cut sho");
+    fs::write(&path, &interrupted).unwrap();
+
+    let deny = Fake {
+        deny_resume: true,
+        ..Fake::default()
+    };
+    assert!(matches!(
+        Session::reopen(&path, origin(), deny),
+        Err(Failure::ResumeUnavailable)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), interrupted);
+
+    let owner = Session::reopen(&path, origin(), Fake::default()).unwrap();
+    assert_eq!(owner.replay(0).unwrap()[0].prompt, "pending");
 }
 
 #[test]

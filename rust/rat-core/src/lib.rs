@@ -100,6 +100,10 @@ pub struct Session<A> {
 }
 
 const FORMAT: &str = "rat-proof-1";
+/// Format, host, Rex session, pane and ACP session come before the turns.
+const HEADER_FIELDS: usize = 5;
+/// The reply recorded for a prompt whose owner ended before saving one.
+pub const INTERRUPTED_REPLY: &str = "[This turn was interrupted before its reply was saved. The agent may have done part of the work. The message was not sent again.]";
 
 impl<A: Acp> Session<A> {
     /// This is the only creation path. Reserve the journal before asking the agent.
@@ -172,16 +176,29 @@ impl<A: Acp> Session<A> {
         })
     }
 
+    /// Reopens a saved session with the exact ACP session it was created with.
+    ///
+    /// The previous owner may have been killed, or the host may have lost power,
+    /// at any point of a turn. Once the agent is restored, a record that was cut
+    /// short is removed and a prompt without a reply is closed with
+    /// `INTERRUPTED_REPLY`. It is never sent again: the agent may have acted on
+    /// it. If the agent cannot be restored, the journal is left as it was.
     pub fn reopen(path: &Path, origin: RexOrigin, mut agent: A) -> Result<Self, Failure> {
         let mut journal = OpenOptions::new().read(true).append(true).open(path)?;
         journal.try_lock().map_err(io::Error::from)?;
         let file_len = usize::try_from(journal.metadata()?.len()).unwrap_or(0);
         let mut bytes = Vec::with_capacity(file_len);
         journal.read_to_end(&mut bytes)?;
-        let mut fields = bytes
-            .strip_suffix(&[0])
-            .ok_or(Failure::InvalidJournal)?
-            .split(|byte| *byte == 0);
+        // Whatever follows the last terminator was cut short while being written.
+        let complete = bytes
+            .iter()
+            .rposition(|byte| *byte == 0)
+            .ok_or(Failure::InvalidJournal)?;
+        let field_count = bytes.iter().filter(|byte| **byte == 0).count();
+        if field_count < HEADER_FIELDS {
+            return Err(Failure::InvalidJournal);
+        }
+        let mut fields = bytes[..complete].split(|byte| *byte == 0);
         if fields.next() != Some(FORMAT.as_bytes()) {
             return Err(Failure::InvalidJournal);
         }
@@ -197,10 +214,13 @@ impl<A: Acp> Session<A> {
                 .ok_or(Failure::InvalidJournal)?,
         )?
         .to_owned();
-        let estimated_turns = bytes.iter().filter(|&&b| b == 0).count().saturating_sub(5) / 2;
-        let mut turns = Vec::with_capacity(estimated_turns);
+        let mut turns = Vec::with_capacity((field_count - HEADER_FIELDS).div_ceil(2));
+        let mut pending = None;
         while let Some(prompt) = fields.next() {
-            let reply = fields.next().ok_or(Failure::UnresolvedTurn)?;
+            let Some(reply) = fields.next() else {
+                pending = Some(journal_text(prompt)?.to_owned());
+                break;
+            };
             // 0xff cannot occur in a legacy UTF-8 reply. A rich reply remains
             // one NUL-delimited field, so a partial write cannot commit its text alone.
             let mut parts = reply.splitn(2, |byte| *byte == 0xff);
@@ -217,6 +237,24 @@ impl<A: Acp> Session<A> {
             }));
         }
         agent.restore_exact(&acp_id)?;
+        let complete_len = complete as u64 + 1;
+        if complete_len < bytes.len() as u64 {
+            journal.set_len(complete_len)?;
+            journal.sync_data()?;
+        }
+        if let Some(prompt) = pending {
+            if let Err(error) = append(&mut journal, &[INTERRUPTED_REPLY]) {
+                // Leave the prompt pending, so the next reopen can close it.
+                let _ = journal.set_len(complete_len);
+                let _ = journal.sync_data();
+                return Err(error);
+            }
+            turns.push(Arc::new(Turn {
+                prompt,
+                reply: INTERRUPTED_REPLY.to_owned(),
+                rich: None,
+            }));
+        }
         Ok(Self {
             agent,
             journal,
@@ -249,7 +287,8 @@ impl<A: Acp> Session<A> {
         self.turns.get(cursor..)
     }
 
-    /// An interrupted or failed submission leaves a durable pending prompt.
+    /// An interrupted or failed submission leaves a durable pending prompt,
+    /// which blocks further prompts until `reopen` closes it.
     pub fn submit(&mut self, prompt: &str) -> Result<(), Failure> {
         self.submit_with(prompt, |agent, id| {
             agent.prompt(id, prompt).map(|reply| (reply, None))
