@@ -45,7 +45,7 @@ bun run --cwd packages/rat-chat build
 ./packages/rat-chat/dist/rat-chat setup
 ```
 
-Or run `./scripts/install-local.sh` to build `rat-rex-owner`, `rat-chat-web`, and `rat-chat`, install `rat-rex-owner`, `rat-chat`, `rex-chat` (symlink), and `pixel-app.cjs` into `~/.local/bin`, and run `rat-chat setup`.
+Or run `PREFIX="$HOME/.local/bin" ./scripts/install-local.sh` to build `rat-rex-owner`, `rat-chat-web`, and `rat-chat`, install `rat-rex-owner`, `rat-chat`, `rex-chat` (symlink), and `pixel-app.cjs` into `~/.local/bin`, and run `rat-chat setup`.
 
 `rat-chat setup` installs `@zenbu-labs/pixel` into `~/.local/share/rex-pixel` (respecting `XDG_DATA_HOME`). `rat-chat` also auto-discovers `~/.local/share/rat-chat/pixel` (legacy fallback), `PIXEL_ELECTRON_APP`, `PIXEL_PACKAGE_DIR`, local `node_modules`, and global Bun/Homebrew installs.
 

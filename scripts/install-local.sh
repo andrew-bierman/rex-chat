@@ -2,8 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PREFIX="${PREFIX:-$HOME/.local/bin}"
+# Without PREFIX this is a development build: keep it off PATH and leave the runtime setup alone.
 SKIP_PIXEL_SETUP=0
+[[ -n "${PREFIX:-}" ]] || SKIP_PIXEL_SETUP=1
+PREFIX="${PREFIX:-$ROOT/.dev/bin}"
 
 for arg in "$@"; do
   case "$arg" in
@@ -15,9 +17,9 @@ for arg in "$@"; do
 Usage: scripts/install-local.sh [--skip-pixel-setup]
 
 Builds rat-rex-owner, rat-chat-web, and rat-chat from source and installs
-rat-rex-owner, rat-chat, rex-chat (symlink), and pixel-app.cjs into PREFIX
-(default: ~/.local/bin). Also runs `rat-chat setup` unless --skip-pixel-setup
-is passed.
+rat-rex-owner, rat-chat, rex-chat (symlink), and pixel-app.cjs into PREFIX.
+Without PREFIX it is a development build in .dev/bin and `rat-chat setup` is
+skipped; with PREFIX, setup runs unless --skip-pixel-setup is passed.
 EOF
       exit 0
       ;;
