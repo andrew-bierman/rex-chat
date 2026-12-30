@@ -128,7 +128,7 @@ fn local_path(uri: &str) -> Option<String> {
         return None;
     }
     let mut bytes = encoded.bytes();
-    let mut decoded = Vec::new();
+    let mut decoded = Vec::with_capacity(encoded.len());
     while let Some(byte) = bytes.next() {
         let decoded_byte = match byte {
             b'%' => {
