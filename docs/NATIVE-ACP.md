@@ -6,6 +6,8 @@ Rat discovers live owners in direct child directories of its private owner root.
 
 If an owner has exited, restarting it in the original Rex block is the [Rust owner's recovery flow](../rust/rat-core/README.md). Rat attaches to running owners. If Rex has removed the original block, the saved identity is unavailable.
 
+Closing the owner's Rex block, or ending the owner with `SIGTERM`, `SIGHUP` or `SIGINT`, also ends its agent and the tools the agent is running. A running turn is asked to stop first and is saved with the text it has so far, so the conversation can be resumed. This takes a few seconds at most, after which an agent that does not comply is killed. An owner started with `nohup` ignores `SIGHUP`. `SIGKILL` cannot be handled, so avoid it: the agent may keep running.
+
 ## Configure New Conversation
 
 Run `./scripts/setup.sh --with-acp` to package the owner in the local development app. Then run `./scripts/launch-acp.sh -- /absolute/path/to/trusted-acp-agent ARG` with your chosen ACP executable and its arguments. The launcher passes the packaged owner path, a JSON argument array, and the current working directory to Rat.

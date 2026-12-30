@@ -18,7 +18,7 @@ use std::{
     process::{Command, ExitCode},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Condvar, Mutex, TryLockError,
+        Arc, Condvar, Mutex, OnceLock, TryLockError,
     },
     thread,
     time::{Duration, Instant},
@@ -31,6 +31,10 @@ use rat_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+// Cargo would build a file directly under `src/bin` as another program.
+#[path = "rat-rex-owner/shutdown.rs"]
+mod shutdown;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_REQUEST: usize = MAX_RICH_REQUEST;
@@ -213,6 +217,8 @@ struct Owner {
     /// Notified whenever `session` is released after a submission attempt.
     settle_gate: (Mutex<u64>, Condvar),
     submission: Mutex<()>,
+    /// Submissions whose sender has not been told the outcome yet.
+    replies: AtomicUsize,
     interaction: Interaction,
 }
 
@@ -445,7 +451,9 @@ fn serve(directory: &Path, mode: ServeMode) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     let listener = UnixListener::bind(&socket)?;
-    let _socket = Socket(socket);
+    let _socket = Socket(socket.clone());
+    let serving = Arc::new(OnceLock::new());
+    shutdown::watch(serving.clone(), socket)?;
 
     let launch_path = directory.join("launch.json");
     let (launch, attach_id) = match mode {
@@ -505,8 +513,10 @@ fn serve(directory: &Path, mode: ServeMode) -> Result<()> {
         session: Mutex::new(session),
         settle_gate: (Mutex::new(0), Condvar::new()),
         submission: Mutex::new(()),
+        replies: AtomicUsize::new(0),
         interaction,
     });
+    let _ = serving.set(owner.clone());
     let clients = Arc::new(AtomicUsize::new(0));
     let pool = ClientPool::new(owner);
     for connection in listener.incoming() {
@@ -645,6 +655,21 @@ impl Drop for ClientPermit {
     }
 }
 
+struct PendingReply<'a>(&'a AtomicUsize);
+
+impl<'a> PendingReply<'a> {
+    fn new(replies: &'a AtomicUsize) -> Self {
+        replies.fetch_add(1, Ordering::AcqRel);
+        Self(replies)
+    }
+}
+
+impl Drop for PendingReply<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn write_error(writer: &mut impl Write, message: &str) -> Result<()> {
     writer.write_all(br#"{"error":"#)?;
     serde_json::to_writer(&mut *writer, message)?;
@@ -674,10 +699,14 @@ fn respond(mut stream: UnixStream, owner: &Owner) -> Result<()> {
                 Err(error) => write_error(&mut writer, error)?,
             }
         }
-        Ok(Request::Submit { text, attachments }) => match owner.handle_submit(text, attachments) {
-            Ok(cursor) => write!(writer, r#"{{"result":{{"cursor":{cursor}}}}}"#)?,
-            Err(error) => write_error(&mut writer, &error.to_string())?,
-        },
+        Ok(Request::Submit { text, attachments }) => {
+            let _reply = PendingReply::new(&owner.replies);
+            match owner.handle_submit(text, attachments) {
+                Ok(cursor) => write!(writer, r#"{{"result":{{"cursor":{cursor}}}}}"#)?,
+                Err(error) => write_error(&mut writer, &error.to_string())?,
+            }
+            writer.flush()?;
+        }
         Ok(Request::SelectPermission {
             turn_id,
             permission_id,
@@ -875,7 +904,9 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let result = run();
+    shutdown::finished();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

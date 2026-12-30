@@ -895,9 +895,10 @@ mod.setup({
     assert.equal(stillAlive.status, 0, `R4 (#67): owner must stay alive after chat block closes:\n${stillAlive.stderr}`);
     console.log("PASS R4(#67): Closing chat leaves rat-rex-owner running");
 
-    // H6 & R5 (#68): Kill rat-rex-owner leaving stale sock, prove sock is dead, then reopen via rex_chat AND serve
+    // H6 & R5 (#68): Kill rat-rex-owner leaving stale sock, prove sock is dead, then reopen via rex_chat AND serve.
+    // Only SIGKILL leaves one: the owner removes its socket on signals it can handle.
     try {
-      execFileSync("pkill", ["-f", `${stateDir} create`], { stdio: "ignore" });
+      execFileSync("pkill", ["-KILL", "-f", `${stateDir} create`], { stdio: "ignore" });
     } catch {
       // ignore
     }
