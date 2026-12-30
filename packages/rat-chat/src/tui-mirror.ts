@@ -80,6 +80,9 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
   let turnActive = false;
   let localSentBaselineCapture = "";
   let lastRawText = "";
+  let hasLastRawText = false;
+  let lastParsedCapture: ReturnType<typeof parseTerminalCaptureToHistory> | null = null;
+  let cachedSnapshot: ChatStateSnapshot | null = null;
   let unavailable = false;
   // Counts sends and stops, so a capture taken before one is not read as its outcome.
   let inputs = 0;
@@ -89,14 +92,24 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
   let typing: Promise<void> = Promise.resolve();
   const listeners = new Set<() => void>();
 
+  function invalidateSnapshot(): void {
+    cachedSnapshot = null;
+  }
+
   function notifyListeners(): void {
+    if (listeners.size === 0) return;
+    if (listeners.size === 1) {
+      listeners.values().next().value?.();
+      return;
+    }
     for (const fn of listeners) {
       fn();
     }
   }
 
   function snapshot(): ChatStateSnapshot {
-    return {
+    if (cachedSnapshot !== null) return cachedSnapshot;
+    cachedSnapshot = {
       session: sessionLabel,
       capabilities: {},
       status,
@@ -121,6 +134,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
       revision,
       submission,
     };
+    return cachedSnapshot;
   }
 
   let syncInFlight: Promise<void> | null = null;
@@ -137,21 +151,37 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
             turnActive = false;
             status = MIRROR_UNAVAILABLE_STATUS;
             revision += 1;
+            invalidateSnapshot();
           }
           return;
         }
-        sessionLabel = `${transcript.agent}: ${transcript.title}`;
-        const converted = parseTerminalCaptureToHistory(transcript.rawText);
+        const nextSessionLabel = `${transcript.agent}: ${transcript.title}`;
+        const rawUnchanged = hasLastRawText && transcript.rawText === lastRawText;
+        const converted =
+          rawUnchanged && lastParsedCapture !== null
+            ? lastParsedCapture
+            : parseTerminalCaptureToHistory(transcript.rawText);
+        if (!rawUnchanged || lastParsedCapture === null) {
+          lastParsedCapture = converted;
+        }
         const busy = Boolean(transcript.busy);
         const nextTurnActive = busy || (pending !== null && transcript.rawText === localSentBaselineCapture);
         const changed =
           unavailable ||
-          transcript.rawText !== lastRawText ||
+          !rawUnchanged ||
           converted.history.length !== history.length ||
           converted.history[converted.history.length - 1]?.reply !== history[history.length - 1]?.reply ||
           nextTurnActive !== turnActive;
+        const prevSessionLabel = sessionLabel;
+        const prevStatus = status;
+        const prevPending = pending;
+        const prevSubmission = submission;
+        const prevTurnActive = turnActive;
+
+        sessionLabel = nextSessionLabel;
         unavailable = false;
         lastRawText = transcript.rawText;
+        hasLastRawText = true;
         history = converted.history;
         turnActive = nextTurnActive;
 
@@ -172,6 +202,16 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         }
         if (changed) {
           revision += 1;
+        }
+        if (
+          changed ||
+          sessionLabel !== prevSessionLabel ||
+          status !== prevStatus ||
+          pending !== prevPending ||
+          submission !== prevSubmission ||
+          turnActive !== prevTurnActive
+        ) {
+          invalidateSnapshot();
         }
       } finally {
         syncInFlight = null;
@@ -260,6 +300,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
         submission = null;
         status = "Sent to live TUI…";
         revision += 1;
+        invalidateSnapshot();
         notifyListeners();
 
         typing = typing.then(async () => {
@@ -278,6 +319,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
               submission = "stopped";
               status = "Stopped before sending";
               revision += 1;
+              invalidateSnapshot();
             }
           } catch (err) {
             pending = null;
@@ -286,6 +328,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
             submission = "rejected";
             status = err instanceof Error ? err.message : "Failed to send to TUI";
             revision += 1;
+            invalidateSnapshot();
           }
           notifyListeners();
         });
@@ -306,6 +349,7 @@ export async function startMirrorBridgeServer(options: MirrorBridgeOptions): Pro
           pending = null;
           turnActive = false;
           revision += 1;
+          invalidateSnapshot();
           notifyListeners();
           return jsonResponse(202, snapshot());
         } catch (err) {

@@ -1,3 +1,4 @@
+import { createMockClient } from "./mock-client";
 import type {
   ChatState,
   PermissionRequest,
@@ -26,6 +27,39 @@ export interface AuthTokenOptions {
   metaToken?: string | null;
   sessionToken?: string | null;
   replaceState?: (url: string) => void;
+}
+
+/** Zero-split cookie scan for `rat_token` or `rat-token`, tolerating malformed sibling cookies. */
+function findAuthCookieToken(cookieSource: string): string | null {
+  let start = 0;
+  const len = cookieSource.length;
+  while (start < len) {
+    let end = cookieSource.indexOf(";", start);
+    if (end === -1) end = len;
+    let s = start;
+    while (s < end && cookieSource.charCodeAt(s) <= 32) s += 1;
+    let e = end;
+    while (e > s && cookieSource.charCodeAt(e - 1) <= 32) e -= 1;
+    const eq = cookieSource.indexOf("=", s);
+    if (eq > s && eq < e) {
+      const key = cookieSource.slice(s, eq);
+      if (key === "rat_token" || key === "rat-token") {
+        const value = cookieSource.slice(eq + 1, e);
+        if (value) {
+          // Cookies are shared by every page on this host, whatever its port, so
+          // another local app can leave a value that is not valid percent-encoding.
+          // That must not stop the chat from loading; try the next source instead.
+          try {
+            return decodeURIComponent(value);
+          } catch {
+            // Try subsequent cookies or fallbacks.
+          }
+        }
+      }
+    }
+    start = end + 1;
+  }
+  return null;
 }
 
 export function resolveAuthToken(options?: AuthTokenOptions): string | null {
@@ -65,21 +99,8 @@ export function resolveAuthToken(options?: AuthTokenOptions): string | null {
 
   const cookieSource = options?.cookie ?? (hasDocument ? document.cookie : "");
   if (cookieSource) {
-    for (const part of cookieSource.split(";")) {
-      const [rawKey, ...rest] = part.trim().split("=");
-      if (rawKey === "rat_token" || rawKey === "rat-token") {
-        const value = rest.join("=");
-        if (!value) continue;
-        // Cookies are shared by every page on this host, whatever its port, so
-        // another local app can leave a value that is not valid percent-encoding.
-        // That must not stop the chat from loading; try the next source instead.
-        try {
-          return decodeURIComponent(value);
-        } catch {
-          continue;
-        }
-      }
-    }
+    const cookieToken = findAuthCookieToken(cookieSource);
+    if (cookieToken !== null) return cookieToken;
   }
 
   if (options?.sessionToken !== undefined) {
@@ -149,17 +170,20 @@ export function createRatChatClient(options?: {
 
   const token = options?.token !== undefined ? options.token : resolveAuthToken();
   const fetchFn = options?.fetchFn ?? fetch.bind(globalThis);
+  const baseHeaders = buildHeaders(token, false);
+  const jsonHeaders = buildHeaders(token, true);
+  const eventsUrl = buildEventsUrl(token);
 
   async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const hasBody = init.body !== undefined;
+    const defaultHeaders = init.body !== undefined ? jsonHeaders : baseHeaders;
+    const headers = init.headers
+      ? { ...defaultHeaders, ...(init.headers as Record<string, string>) }
+      : { ...defaultHeaders };
     const response = await fetchFn(path, {
       ...init,
       credentials: "same-origin",
       redirect: "error",
-      headers: {
-        ...buildHeaders(token, hasBody),
-        ...(init.headers as Record<string, string> | undefined),
-      },
+      headers,
     });
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))) as { error?: string };
@@ -180,7 +204,7 @@ export function createRatChatClient(options?: {
       if (typeof EventSource === "undefined") {
         return () => {};
       }
-      const source = new EventSource(buildEventsUrl(token), { withCredentials: true });
+      const source = new EventSource(eventsUrl, { withCredentials: true });
       source.onmessage = (event) => {
         try {
           const parsed = JSON.parse(event.data) as ChatState;
@@ -217,211 +241,8 @@ export function createRatChatClient(options?: {
     async focusTerminal() {
       await request<{ ok: boolean }>("/api/focus", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: "{}",
       });
     },
-  };
-}
-
-function createMockClient(): RatChatClient {
-  let state: ChatState = {
-    session: "rat-demo-01",
-    capabilities: {
-      resourceLink: true,
-      embeddedContext: true,
-      image: true,
-    },
-    status: "Ready",
-    blocked: false,
-    revision: 1,
-    submission: "complete",
-    pending: null,
-    pending_files: 0,
-    turn: null,
-    offers: [],
-    history_from: 0,
-    history: [
-      {
-        prompt: "Inspect `src/api/client.ts` and summarize how auth tokens work.",
-        reply: "",
-        content: {
-          reply: [
-            {
-              source: "thought",
-              content: {
-                type: "text",
-                text: "Checking how `?token=` is extracted and stripped via `history.replaceState`, then verifying `X-Rat-Token` and `X-Rat-Panel: 1` headers.",
-              },
-            },
-            {
-              source: "tool",
-              tool_content: {
-                type: "diff",
-                path: "src/api/client.ts",
-                oldText: "const token = null;",
-                newText: "const token = resolveAuthToken();",
-              },
-            },
-            {
-              source: "assistant",
-              content: {
-                type: "text",
-                text: "The bridge client reads `?token=...` on boot, immediately strips it with `history.replaceState(null, \"\", \"/\")`, and attaches `X-Rat-Token` plus `X-Rat-Panel: 1` to every request.\n\n```ts\nconst headers = {\n  \"X-Rat-Panel\": \"1\",\n  \"X-Rat-Token\": token,\n};\n```\n\nProvider URIs like `rat://session/local` stay inert and copyable.",
-              },
-            },
-          ],
-        },
-      },
-    ],
-  };
-
-  const listeners = new Set<(next: ChatState) => void>();
-  let streamTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function emit() {
-    const snapshot = structuredClone(state);
-    for (const listener of listeners) {
-      listener(snapshot);
-    }
-  }
-
-  return {
-    isMock: true,
-    async getState() {
-      return structuredClone(state);
-    },
-    subscribe(onState) {
-      listeners.add(onState);
-      return () => {
-        listeners.delete(onState);
-      };
-    },
-    async send(payload) {
-      state = {
-        ...state,
-        revision: state.revision + 1,
-        pending: payload.text,
-        pending_files: payload.attachments.length,
-        submission: "pending",
-        status: "Thinking…",
-      };
-      emit();
-
-      const turnId = `turn-${state.revision}`;
-      setTimeout(() => {
-        state = {
-          ...state,
-          revision: state.revision + 1,
-          pending: null,
-          pending_files: 0,
-          status: "Waiting for approval",
-          turn: {
-            id: turnId,
-            cursor: 1,
-            active: true,
-            events: [
-              {
-                kind: "rich_content",
-                block: {
-                  source: "thought",
-                  content: {
-                    type: "text",
-                    text: "Evaluating the user prompt and preparing a safe file inspection.",
-                  },
-                },
-              },
-              {
-                kind: "tool_call",
-                tool_call_id: "tc-mock-1",
-                title: "Read workspace status",
-                status: "approval-requested",
-              },
-            ],
-          },
-          offers: [
-            [turnId, "perm-1", "allow_once", "Allow once", "Run `git status` in workspace?"],
-            [turnId, "perm-1", "allow_always", "Allow always", "Run `git status` in workspace?"],
-            [turnId, "perm-1", "reject_once", "Reject", "Run `git status` in workspace?"],
-            [turnId, "perm-1", "reject_always", "Always reject", "Run `git status` in workspace?"],
-          ],
-        };
-        emit();
-      }, 250);
-
-      return structuredClone(state);
-    },
-    async respondPermission(payload) {
-      const approved = payload.option_id.startsWith("allow");
-      state = {
-        ...state,
-        revision: state.revision + 1,
-        offers: [],
-        status: approved ? "Running tool…" : "Permission rejected",
-        turn: state.turn
-          ? {
-              ...state.turn,
-              cursor: state.turn.cursor + 1,
-              events: [
-                ...(state.turn.events ?? []),
-                {
-                  kind: "tool_call_update",
-                  tool_call_id: "tc-mock-1",
-                  title: "Read workspace status",
-                  status: approved ? "completed" : "denied",
-                },
-                {
-                  kind: "assistant_text",
-                  text: approved
-                    ? "Tool approved and completed cleanly."
-                    : "Understood — skipped running the tool.",
-                },
-              ],
-            }
-          : null,
-      };
-      emit();
-
-      streamTimer = setTimeout(() => {
-        if (!state.turn) return;
-        const promptText = state.history.length ? "Follow-up request" : "Prompt";
-        const replyText = approved
-          ? "Tool approved and completed cleanly."
-          : "Understood — skipped running the tool.";
-        state = {
-          ...state,
-          revision: state.revision + 1,
-          status: "Ready",
-          submission: "complete",
-          history: [
-            ...state.history,
-            {
-              prompt: promptText,
-              reply: replyText,
-            },
-          ],
-          turn: null,
-        };
-        emit();
-      }, 450);
-
-      return structuredClone(state);
-    },
-    async stop(payload) {
-      if (streamTimer) clearTimeout(streamTimer);
-      state = {
-        ...state,
-        revision: state.revision + 1,
-        status: "Stopped",
-        submission: "stopped",
-        offers: [],
-        turn:
-          state.turn && state.turn.id === payload.turn_id
-            ? { ...state.turn, active: false, stopping: true }
-            : null,
-      };
-      emit();
-      return structuredClone(state);
-    },
-    async focusTerminal() {},
   };
 }
