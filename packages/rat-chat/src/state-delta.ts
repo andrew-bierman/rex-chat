@@ -19,7 +19,26 @@ export interface StateDelta extends Omit<ChatStateSnapshot, "turn"> {
 }
 
 function isPlainText(event: TurnEvent): event is TurnEvent & { text: string } {
-  return event.kind === "assistant_text" && typeof event.text === "string" && Object.keys(event).length === 2;
+  if (event.kind !== "assistant_text" || typeof event.text !== "string") return false;
+  let keys = 0;
+  for (const key in event) {
+    if (Object.prototype.hasOwnProperty.call(event, key)) {
+      keys += 1;
+      if (keys > 2) return false;
+    }
+  }
+  return keys === 2;
+}
+
+const serializedEventCache = new WeakMap<TurnEvent, string>();
+
+function serializedEvent(event: TurnEvent): string {
+  let cached = serializedEventCache.get(event);
+  if (cached === undefined) {
+    cached = JSON.stringify(event);
+    serializedEventCache.set(event, cached);
+  }
+  return cached;
 }
 
 /**
@@ -49,7 +68,11 @@ export function joinReplyText(events: TurnEvent[]): TurnEvent[] {
 function sameEvent(a: TurnEvent, b: TurnEvent): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind || a.text !== b.text) return false;
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (isPlainText(a) && isPlainText(b)) return true;
+  if (a.tool_call_id !== b.tool_call_id || a.title !== b.title || a.status !== b.status) {
+    return false;
+  }
+  return serializedEvent(a) === serializedEvent(b);
 }
 
 function diffEvents(
