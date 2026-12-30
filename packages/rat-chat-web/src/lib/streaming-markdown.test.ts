@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { rehypeStampPositions } from "./streaming-markdown";
+import { rehypeStampPositions, streamingRehypePlugins } from "./streaming-markdown";
 
 describe("rehypeStampPositions", () => {
   const paragraph = (value: string) => ({
@@ -53,5 +53,63 @@ describe("rehypeStampPositions", () => {
       start: { line: 4, column: 1 },
       end: { line: 4, column: 3 },
     });
+  });
+
+  it("keeps finished sibling positions stable while a trailing paragraph streams", () => {
+    const makeTree = (tail: string) => ({
+      type: "root",
+      children: [
+        { type: "element", children: [{ type: "text", value: "Done paragraph" }], position: undefined as unknown },
+        {
+          type: "element",
+          children: [
+            { type: "element", children: [{ type: "text", value: "prefix " }], position: undefined as unknown },
+            { type: "text", value: tail, position: undefined as unknown },
+          ],
+          position: undefined as unknown,
+        },
+      ],
+    });
+
+    const first = makeTree("hi");
+    const second = makeTree("hi there");
+    rehypeStampPositions()(first);
+    rehypeStampPositions()(second);
+
+    expect(first.children[0].position).toEqual(second.children[0].position);
+    expect(first.children[1].position).not.toEqual(second.children[1].position);
+    expect(first.children[1].position).toEqual({
+      start: { line: 4, column: 1 },
+      end: { line: 4, column: "prefix hi".length + 1 },
+    });
+    expect(second.children[1].position).toEqual({
+      start: { line: 4, column: 1 },
+      end: { line: 4, column: "prefix hi there".length + 1 },
+    });
+  });
+
+  it("handles empty roots, missing children, and undefined text values cleanly", () => {
+    const tree = {
+      type: "root",
+      children: [
+        { type: "element", position: undefined as unknown },
+        { type: "text", position: undefined as unknown },
+        { type: "element", children: [], position: undefined as unknown },
+      ],
+      position: undefined as unknown,
+    };
+
+    rehypeStampPositions()(tree);
+
+    expect(tree.position).toEqual({ start: { line: 1, column: 1 }, end: { line: 1, column: 1 } });
+    expect(tree.children[0].position).toEqual({ start: { line: 2, column: 1 }, end: { line: 2, column: 1 } });
+    expect(tree.children[1].position).toEqual({ start: { line: 3, column: 1 }, end: { line: 3, column: 1 } });
+    expect(tree.children[2].position).toEqual({ start: { line: 4, column: 1 }, end: { line: 4, column: 1 } });
+  });
+
+  it("appends rehypeStampPositions after default Streamdown rehype plugins", () => {
+    expect(Array.isArray(streamingRehypePlugins)).toBe(true);
+    expect(streamingRehypePlugins.length).toBeGreaterThanOrEqual(2);
+    expect(streamingRehypePlugins[streamingRehypePlugins.length - 1]).toBe(rehypeStampPositions);
   });
 });
