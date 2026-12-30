@@ -1,3 +1,5 @@
+import type { SearchHit } from "./history-search";
+import type { JournalTurn } from "./journal";
 import type {
   DiscoverResult,
   PermissionItem,
@@ -91,4 +93,27 @@ export interface HostSseEvent {
 export interface HostResyncEvent {
   type: "resync";
   sessions: SessionSummary[];
+}
+
+export interface SearchResult {
+  session: SessionSummary;
+  /** How many turns match, which can be more than `hits` holds. */
+  matches: number;
+  /** Newest turn first. */
+  hits: SearchHit[];
+}
+
+export interface SearchResponse {
+  query: string;
+  /** Most recently used session first. */
+  results: SearchResult[];
+  /** Older sessions match as well. */
+  more: boolean;
+}
+
+export interface HistoryPageResponse {
+  /** Position of the first returned turn in the whole history. */
+  from: number;
+  total: number;
+  turns: JournalTurn[];
 }
