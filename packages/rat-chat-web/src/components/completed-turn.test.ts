@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import type { CompletedTurn } from "../api/types";
-import { extractTurnCopyText } from "./CompletedTurnItem";
+import type { CompletedTurn, RichEntry } from "../api/types";
+import {
+  extractTurnCopyText,
+  normalizeUserPromptEntries,
+} from "./CompletedTurnItem";
 
 describe("extractTurnCopyText", () => {
   test("extracts plain prompt and reply text", () => {
@@ -42,5 +45,22 @@ describe("extractTurnCopyText", () => {
       },
     };
     expect(extractTurnCopyText(turn, "assistant")).toBe("Updated file.ts");
+  });
+
+  test("normalizeUserPromptEntries reuses already-user arrays and normalizes non-user entries", () => {
+    expect(normalizeUserPromptEntries(undefined)).toBeUndefined();
+    expect(normalizeUserPromptEntries([])).toBeUndefined();
+
+    const userOnly: RichEntry[] = [
+      { source: "user", content: { type: "text", text: "attached" } },
+    ];
+    expect(normalizeUserPromptEntries(userOnly)).toBe(userOnly);
+
+    const mixed: RichEntry[] = [
+      { source: "assistant", content: { type: "text", text: "coerced" } },
+    ];
+    const normalized = normalizeUserPromptEntries(mixed);
+    expect(normalized).not.toBe(mixed);
+    expect(normalized?.[0]?.source).toBe("user");
   });
 });
