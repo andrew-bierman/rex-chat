@@ -149,6 +149,7 @@ const env = {
 };
 for (const key of ["REX_BLOCK", "REX_SESSION", "RAT_REX_OWNER", "RAT_ORIGIN_BLOCK", "RAT_TURN_IDLE_SECS"]) delete env[key];
 
+let rexSession = "";
 const python = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
 const agent = (id, ...args) => ({ id, label: id, command: [python, AGENT, ...args] });
 
@@ -236,6 +237,49 @@ const scenarios = {
     const next = await s.ask("are you there", 2);
     assert.deepEqual([next.history[0].reply, next.blocked], ["LAST_WORDS", false]);
     assert.match(next.history[1].reply, /are you there/);
+  },
+
+  async "saved chats stay searchable after their owner exits"({ svc }) {
+    const s = await svc.create();
+    await s.ask("find the xylophone", 1);
+    const state = await s.ask("and then the zither", 2);
+    const find = async (words) =>
+      (await svc.client.get(`/v1/search?q=${encodeURIComponent(words)}`)).body.results.find((r) => r.session.id === s.id);
+    assert.equal((await find("XYLOPHONE")).hits.at(-1).turn, 0);
+    process.kill(ownerPid(path.join(svc.sessions, s.id)), "SIGKILL");
+    assert.equal((await find("then zither")).hits[0].turn, 1);
+    const page = (await svc.client.get(`/v1/sessions/${s.id}/history`)).body;
+    assert.deepEqual(page, { from: 0, total: 2, turns: state.history.map(({ prompt, reply }) => ({ prompt, reply })) });
+  },
+
+  async "a dead session is resumed with its agent session and history"() {
+    let svc = await startService("resume");
+    const s = await svc.create();
+    const before = await s.ask("before the crash", 1);
+    const stream = await s.stream();
+    const dir = path.join(svc.sessions, s.id);
+    process.kill(ownerPid(dir), "SIGKILL");
+    await until("disconnect notice", () => /disconnected/i.test(stream.last?.status ?? ""));
+    const answers = await Promise.all([s.act("resume"), s.act("resume")]);
+    assert.deepEqual(answers.map((r) => r.status), [200, 200], JSON.stringify(answers.map((r) => r.body.error)));
+    assert.equal(answers[0].body.session.acp_session_id, before.session);
+    await until("recovered stream", () => stream.last.status === "Ready");
+    stream.close();
+    assert.match((await s.ask("after the crash", 2)).history[1].reply, /after the crash/);
+
+    // After a restart the service may run in another pane. The chat still belongs to its own.
+    process.kill(ownerPid(dir), "SIGKILL");
+    svc.proc.kill("SIGTERM");
+    await until("service exit", () => exited(svc.proc));
+    const pane = spawnSync("rex", ["--autostart=false", "--timeout", "5s", "-S", env.REX_SERVER, "run", "-s", rexSession,
+      "--keep-open", "--json", "--", "/bin/sleep", "600"], { env, encoding: "utf8" });
+    assert.equal(pane.status, 0, pane.stderr);
+    svc = await startService("resume", { REX_BLOCK: JSON.parse(pane.stdout).block_ids[0] });
+    const again = session(svc.client, s.id);
+    const resumed = await again.act("resume");
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    assert.equal(resumed.body.session.location.block_id, env.REX_BLOCK);
+    assert.match((await again.ask("from another pane", 3)).history[2].reply, /from another pane/);
   },
 
   async "a killed owner ends the turn on open streams"({ svc }) {
@@ -375,6 +419,7 @@ async function main() {
     return JSON.parse(res.stdout);
   });
   env.REX_BLOCK = created.initial_windows[0].block_ids[0];
+  rexSession = created.session_id;
 
   const only = process.argv[2];
   const picked = Object.entries(scenarios).filter(([name]) => !only || name.includes(only));

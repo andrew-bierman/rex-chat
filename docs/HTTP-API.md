@@ -17,6 +17,9 @@ rat-service start --port 7337 --public-url https://my-mac.tailnet.ts.net
 
 # Start deterministic synthetic demo mode (for App Review & offline UI tests)
 rat-service start --port 7337 --demo
+
+# Search every saved chat on this host
+rat-service search retry loop
 ```
 
 Live mode must run inside a Rex terminal block: each session's owner asks Rex to confirm the block it belongs to. Outside one, `POST /v1/sessions` returns `503` with the owner's error. Demo mode has no such requirement.
@@ -144,6 +147,61 @@ Every event carries an SSE `id`, and so does the opening frame. After a lost con
 
 An event just after a `resync` may repeat what the list already shows.
 
+### `GET /v1/search`
+
+Searches the prompts and replies of every saved chat on the host, including chats whose owner has exited and chats started from the Rex plugin.
+
+| Parameter | Meaning |
+| --- | --- |
+| `q` | Words and `"quoted phrases"`, at most 200 characters and 8 terms. A turn matches when its prompt and reply together contain all of them. Case is ignored, and a term also matches inside a longer word. |
+| `limit` | Sessions to return, 1 to 50 (default 20). |
+| `session` | Search only this session, and return up to 50 hits instead of 3. |
+
+**Response `200 OK`:**
+
+```json
+{
+  "query": "retry loop",
+  "results": [
+    {
+      "session": { "...": "SessionSummary" },
+      "matches": 4,
+      "hits": [
+        { "turn": 12, "field": "reply", "snippet": "…added a retry loop to the client…", "highlights": [[9, 14], [15, 19]] }
+      ]
+    }
+  ],
+  "more": false
+}
+```
+
+The most recently used session comes first, and its newest matching turn first. `matches` counts every matching turn. `turn` is the position in `history`, counted from 0. `highlights` are `[start, end)` pairs in UTF-16 units. `more` is `true` when older sessions match as well. A turn appears once it is complete. Searching does not contact any owner, so `session` shows its last known status. A `400` explains an invalid parameter.
+
+From a terminal, `rat-service search <words...>` searches the same chats without a running service. Add `--json` for scripts.
+
+### `GET /v1/sessions/:id/history`
+
+Returns completed turns, whether or not the session's owner is running. Without `before` you get the newest ones; pass the last response's `from` as `before` to go further back. `limit` is 1 to 200 (default 50). A page of very long turns can be shorter than `limit`; you have reached the start when `from` is `0`.
+
+```json
+{ "from": 20, "total": 70, "turns": [{ "prompt": "...", "reply": "..." }] }
+```
+
+### `POST /v1/sessions/:id/resume`
+
+Brings back a session whose owner has exited, for example after a crash or a reboot. The service restarts the agent that was saved with the session and restores the same agent session. It takes no body, so a client cannot choose what runs. Any chat on the host can be resumed, including one found with `/v1/search`.
+
+The response waits until the agent is ready, up to 30 seconds. If the owner is already running, nothing is started. Requests made at the same time share one start.
+
+| Response | Meaning |
+| --- | --- |
+| `200` | `{ "session": SessionSummary, "state": ChatStateSnapshot }`. Open streams recover by themselves. |
+| `404` | There is no such session. |
+| `409` | The session was never saved, so there is nothing to resume. |
+| `503` | The owner did not start, or it is running but does not answer. `error` gives the reason, and the session is kept. |
+
+The owner refuses to resume a session whose last prompt has no recorded outcome ("Previous prompt outcome is unknown"), and one that belongs to another Rex session ("Rex origin differs from the saved binding"). Its history stays readable.
+
 ---
 
 ## 4. Per-Session State, Streaming & Controls
@@ -200,7 +258,7 @@ A turn has no overall time limit. It ends as unconfirmed only when the agent sen
 
 `turn.events` always holds the whole reply so far. The owner queues the last 128 events; older reply text arrives as one `assistant_text` event and older tool calls as one `tool_call` each. `dropped` is `true` when older thoughts or other rich content could not be kept. `history` lists the earlier turns even while a turn is running.
 
-If the session's owner process exits, open streams receive a final state with the turn inactive and a `status` starting with "Owner disconnected". The stream stays open and recovers when the owner is resumed.
+If the session's owner process exits, open streams receive a final state with the turn inactive and a `status` starting with "Owner disconnected". The stream stays open and recovers when the owner is resumed, which `POST /v1/sessions/:id/resume` does.
 
 Each item in `attachments` (at most 8) is one of:
 

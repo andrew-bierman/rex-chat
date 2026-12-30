@@ -1,6 +1,10 @@
 import type { ResolvedAsset } from "./assets";
 import { timingSafeEqualStr } from "./service-auth";
 
+const TEXT_DECODER = new TextDecoder();
+const TEXT_ENCODER = new TextEncoder();
+const KEEPALIVE_FRAME = TEXT_ENCODER.encode(": keepalive\n\n");
+
 /**
  * Parses the request URL, or returns null when the client sent a Host header
  * that does not form one. Bun derives `req.url` from Host, so parsing can throw
@@ -18,46 +22,89 @@ export const BRIDGE_CSP_HEADER =
   "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'";
 
 export function securityHeaders(
-  extra: Record<string, string> = {},
+  extra?: Record<string, string>,
   csp?: string,
 ): Record<string, string> {
-  return {
+  const base: Record<string, string> = {
     "Cache-Control": "no-store",
     ...(csp ? { "Content-Security-Policy": csp } : {}),
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    ...extra,
   };
+  return extra ? Object.assign(base, extra) : base;
 }
 
 export function jsonResponse(
   status: number,
   body: unknown,
-  extraHeaders: Record<string, string> = {},
+  extraHeaders?: Record<string, string>,
   csp?: string,
 ): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: securityHeaders(
-      {
-        "Content-Type": "application/json; charset=utf-8",
-        ...extraHeaders,
-      },
-      csp,
-    ),
-  });
+  const headers = securityHeaders(undefined, csp);
+  headers["Content-Type"] = "application/json; charset=utf-8";
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
+  }
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function isCookieSpace(code: number): boolean {
+  return code === 32 || code === 9 || (code >= 10 && code <= 13);
+}
+
+function trimSlice(str: string, start: number, end: number): string {
+  while (start < end && isCookieSpace(str.charCodeAt(start))) start += 1;
+  while (end > start && isCookieSpace(str.charCodeAt(end - 1))) end -= 1;
+  return str.slice(start, end);
 }
 
 export function parseCookies(header: string | null): Record<string, string> {
   const out: Record<string, string> = {};
   if (!header) return out;
-  for (const part of header.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+  const len = header.length;
+  let pos = 0;
+  while (pos < len) {
+    const semi = header.indexOf(";", pos);
+    const end = semi === -1 ? len : semi;
+    const eq = header.indexOf("=", pos);
+    if (eq > pos && eq < end) {
+      const key = trimSlice(header, pos, eq);
+      if (key !== "") {
+        out[key] = trimSlice(header, eq + 1, end);
+      }
+    }
+    pos = semi === -1 ? len : semi + 1;
   }
   return out;
+}
+
+/**
+ * Extracts a single cookie value without allocating a key/value map or `.split(";")` array.
+ * Later duplicate cookies win, matching `parseCookies`.
+ */
+export function readCookie(header: string | null, targetName: string): string | null {
+  if (!header) return null;
+  const len = header.length;
+  const targetLen = targetName.length;
+  let found: string | null = null;
+  let pos = 0;
+  while (pos < len) {
+    const semi = header.indexOf(";", pos);
+    const end = semi === -1 ? len : semi;
+    const eq = header.indexOf("=", pos);
+    if (eq > pos && eq < end) {
+      let kStart = pos;
+      let kEnd = eq;
+      while (kStart < kEnd && isCookieSpace(header.charCodeAt(kStart))) kStart += 1;
+      while (kEnd > kStart && isCookieSpace(header.charCodeAt(kEnd - 1))) kEnd -= 1;
+      if (kEnd - kStart === targetLen && header.startsWith(targetName, kStart)) {
+        found = trimSlice(header, eq + 1, end);
+      }
+    }
+    pos = semi === -1 ? len : semi + 1;
+  }
+  return found;
 }
 
 /**
@@ -81,7 +128,7 @@ export async function readJsonBody(req: Request, maxBytes: number): Promise<Reco
   if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
     throw new Error("Invalid request body size.");
   }
-  const parsed = JSON.parse(new TextDecoder().decode(buf)) as unknown;
+  const parsed = JSON.parse(TEXT_DECODER.decode(buf)) as unknown;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Expected JSON object.");
   }
@@ -94,24 +141,22 @@ export function isBridgeApiAuthorized(
   token: string,
   allowQueryToken: boolean,
 ): { ok: true } | { ok: false; status: 401 | 403; error: string } {
-  const headerToken = req.headers.get("x-rat-token");
-  const panelHeader = req.headers.get("x-rat-panel");
-  const queryToken = allowQueryToken ? url.searchParams.get("token") : null;
-  const cookies = parseCookies(req.headers.get("cookie"));
-  const cookieToken = cookies.rat_panel ?? null;
-
-  if (allowQueryToken && queryToken !== null) {
-    if (!timingSafeEqualStr(queryToken, token)) {
-      return { ok: false, status: 401, error: "Invalid token." };
+  if (allowQueryToken) {
+    const queryToken = url.searchParams.get("token");
+    if (queryToken !== null) {
+      if (!timingSafeEqualStr(queryToken, token)) {
+        return { ok: false, status: 401, error: "Invalid token." };
+      }
+      return { ok: true };
     }
-    return { ok: true };
   }
 
-  const tokenCandidate = headerToken ?? cookieToken;
+  const headerToken = req.headers.get("x-rat-token");
+  const tokenCandidate = headerToken ?? readCookie(req.headers.get("cookie"), "rat_panel");
   if (!tokenCandidate || !timingSafeEqualStr(tokenCandidate, token)) {
     return { ok: false, status: 401, error: "Missing or invalid X-Rat-Token." };
   }
-  if (!allowQueryToken && panelHeader !== "1") {
+  if (!allowQueryToken && req.headers.get("x-rat-panel") !== "1") {
     return { ok: false, status: 403, error: "Missing X-Rat-Panel header." };
   }
   return { ok: true };
@@ -127,34 +172,33 @@ export function serveBridgeAsset(
   if (req.method !== "GET" && req.method !== "HEAD") {
     return new Response("Method Not Allowed", {
       status: 405,
-      headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+      headers: securityHeaders(undefined, BRIDGE_CSP_HEADER),
     });
   }
 
   if (pathname === "/favicon.ico") {
     return new Response(null, {
       status: 204,
-      headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+      headers: securityHeaders(undefined, BRIDGE_CSP_HEADER),
     });
   }
 
   if (pathname === "/") {
-    const queryToken = url.searchParams.get("token");
-    const headerToken = req.headers.get("x-rat-token");
-    const cookies = parseCookies(req.headers.get("cookie"));
-    const cookieToken = cookies.rat_panel ?? null;
-    const provided = queryToken ?? headerToken ?? cookieToken;
+    const provided =
+      url.searchParams.get("token") ??
+      req.headers.get("x-rat-token") ??
+      readCookie(req.headers.get("cookie"), "rat_panel");
     if (!provided || !timingSafeEqualStr(provided, token)) {
       return new Response("Unauthorized", {
         status: 401,
-        headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+        headers: securityHeaders(undefined, BRIDGE_CSP_HEADER),
       });
     }
     const asset = resolveAsset("/");
     if (!asset) {
       return new Response("Not Found", {
         status: 404,
-        headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+        headers: securityHeaders(undefined, BRIDGE_CSP_HEADER),
       });
     }
     const headers = securityHeaders(
@@ -171,7 +215,7 @@ export function serveBridgeAsset(
   if (!asset) {
     return new Response("Not Found", {
       status: 404,
-      headers: securityHeaders({}, BRIDGE_CSP_HEADER),
+      headers: securityHeaders(undefined, BRIDGE_CSP_HEADER),
     });
   }
   return new Response(req.method === "HEAD" ? null : (asset.body as BodyInit), {
@@ -223,7 +267,6 @@ export function createBridgeSseResponse<T>(req: Request, options: BridgeSseOptio
   unsubscribe = options.subscribe(onNotify);
   req.signal.addEventListener("abort", cleanup);
 
-  const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     start(streamController) {
       let lastSig = "";
@@ -235,14 +278,14 @@ export function createBridgeSseResponse<T>(req: Request, options: BridgeSseOptio
         const sig = options.getSignature(snap);
         if (sig !== lastSig) {
           lastSig = sig;
-          streamController.enqueue(encoder.encode(`data: ${JSON.stringify(formatPayload(snap))}\n\n`));
+          streamController.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(formatPayload(snap))}\n\n`));
         }
       };
 
       keepaliveTimer = setInterval(() => {
         if (closed) return;
         try {
-          streamController.enqueue(encoder.encode(": keepalive\n\n"));
+          streamController.enqueue(KEEPALIVE_FRAME);
         } catch {
           cleanup();
         }
