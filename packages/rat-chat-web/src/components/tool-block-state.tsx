@@ -40,33 +40,86 @@ export function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function isLineWhitespace(code: number): boolean {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 13 ||
+    code === 11 ||
+    code === 12 ||
+    code === 0x00a0 ||
+    code === 0xfeff
+  );
+}
+
+/**
+ * Computes UTF-8 byte length, newline count, and first non-empty trimmed line
+ * preview in a single pass without allocating a UTF-8 Uint8Array copy.
+ */
 export function summarizeToolText(text: string): ToolTextSummary {
-  const byteSize = new TextEncoder().encode(text).length;
-  const formattedSize = formatByteSize(byteSize);
   if (!text) {
     return { lineCount: 0, byteSize: 0, formattedSize: "0 B", preview: "" };
   }
 
+  const len = text.length;
+  let byteSize = 0;
   let lineCount = 1;
   let preview = "";
   let lineStart = 0;
+  let lineHasNonWs = false;
 
-  for (let i = 0; i <= text.length; i++) {
-    if (i === text.length || text.charCodeAt(i) === 10) {
-      if (!preview) {
-        const candidate = text.slice(lineStart, i).trim();
-        if (candidate) {
-          preview = candidate.length > 96 ? `${candidate.slice(0, 95)}…` : candidate;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      byteSize += 1;
+      if (code === 10) {
+        if (!preview && lineHasNonWs) {
+          const candidate = text.slice(lineStart, i).trim();
+          if (candidate) {
+            preview = candidate.length > 96 ? `${candidate.slice(0, 95)}…` : candidate;
+          }
         }
-      }
-      if (i < text.length) {
         lineCount += 1;
+        lineStart = i + 1;
+        lineHasNonWs = false;
+      } else if (!preview && !lineHasNonWs && !isLineWhitespace(code)) {
+        lineHasNonWs = true;
       }
-      lineStart = i + 1;
+    } else if (code < 0x800) {
+      byteSize += 2;
+      if (!preview && !lineHasNonWs && !isLineWhitespace(code)) {
+        lineHasNonWs = true;
+      }
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        byteSize += 4;
+        i += 1;
+      } else {
+        byteSize += 3;
+      }
+      if (!preview) lineHasNonWs = true;
+    } else {
+      byteSize += 3;
+      if (!preview && !lineHasNonWs && !isLineWhitespace(code)) {
+        lineHasNonWs = true;
+      }
     }
   }
 
-  return { lineCount, byteSize, formattedSize, preview };
+  if (!preview && lineHasNonWs) {
+    const candidate = text.slice(lineStart, len).trim();
+    if (candidate) {
+      preview = candidate.length > 96 ? `${candidate.slice(0, 95)}…` : candidate;
+    }
+  }
+
+  return {
+    lineCount,
+    byteSize,
+    formattedSize: formatByteSize(byteSize),
+    preview,
+  };
 }
 
 export function shouldAutoCollapseTool(lineCount: number, isStreaming: boolean): boolean {
@@ -80,39 +133,76 @@ export interface TurnMetrics {
   attachments: number;
 }
 
+interface CachedTurnMetrics {
+  contentRef: CompletedTurn["content"];
+  promptLen: number;
+  replyLen: number;
+  metrics: TurnMetrics;
+}
+
+const turnMetricsCache = new WeakMap<CompletedTurn, CachedTurnMetrics>();
+
 export function summarizeTurnMetrics(turn: CompletedTurn): TurnMetrics {
+  const promptEntries = turn.content?.prompt;
+  const replyEntries = turn.content?.reply;
+  const promptLen = promptEntries?.length ?? -1;
+  const replyLen = replyEntries?.length ?? -1;
+
+  const cached = turnMetricsCache.get(turn);
+  if (
+    cached &&
+    cached.contentRef === turn.content &&
+    cached.promptLen === promptLen &&
+    cached.replyLen === replyLen
+  ) {
+    return cached.metrics;
+  }
+
   let tools = 0;
   let diffs = 0;
   let thoughts = 0;
   let attachments = 0;
 
-  for (const entry of turn.content?.prompt ?? []) {
-    if (
-      entry.content?.type === "image" ||
-      entry.content?.type === "resource" ||
-      entry.content?.type === "resource_link"
-    ) {
-      attachments += 1;
+  if (promptEntries) {
+    for (let i = 0; i < promptEntries.length; i += 1) {
+      const entry = promptEntries[i]!;
+      if (
+        entry.content?.type === "image" ||
+        entry.content?.type === "resource" ||
+        entry.content?.type === "resource_link"
+      ) {
+        attachments += 1;
+      }
     }
   }
 
-  for (const entry of turn.content?.reply ?? []) {
-    if (entry.tool_content) {
-      diffs += 1;
-    } else if (entry.source === "tool") {
-      tools += 1;
-    } else if (entry.source === "thought") {
-      thoughts += 1;
-    } else if (
-      entry.content?.type === "image" ||
-      entry.content?.type === "resource" ||
-      entry.content?.type === "resource_link"
-    ) {
-      attachments += 1;
+  if (replyEntries) {
+    for (let i = 0; i < replyEntries.length; i += 1) {
+      const entry = replyEntries[i]!;
+      if (entry.tool_content) {
+        diffs += 1;
+      } else if (entry.source === "tool") {
+        tools += 1;
+      } else if (entry.source === "thought") {
+        thoughts += 1;
+      } else if (
+        entry.content?.type === "image" ||
+        entry.content?.type === "resource" ||
+        entry.content?.type === "resource_link"
+      ) {
+        attachments += 1;
+      }
     }
   }
 
-  return { tools, diffs, thoughts, attachments };
+  const metrics: TurnMetrics = { tools, diffs, thoughts, attachments };
+  turnMetricsCache.set(turn, {
+    contentRef: turn.content,
+    promptLen,
+    replyLen,
+    metrics,
+  });
+  return metrics;
 }
 
 export function turnHasToolsOrDiffs(turn: CompletedTurn): boolean {
@@ -125,26 +215,30 @@ export function findNextTurnWithTools(
   currentFocused: number | null,
   direction: "prev" | "next",
 ): number | null {
-  const toolIndices = visibleTurns
-    .filter(({ turn }) => turnHasToolsOrDiffs(turn))
-    .map(({ index }) => index);
-  if (toolIndices.length === 0) return null;
+  let first: number | null = null;
+  let last: number | null = null;
+  let firstAfter: number | null = null;
+  let lastBefore: number | null = null;
 
-  if (currentFocused === null) {
-    return direction === "next"
-      ? toolIndices[0]
-      : toolIndices[toolIndices.length - 1];
-  }
-
-  if (direction === "next") {
-    const next = toolIndices.find((idx) => idx > currentFocused);
-    return next ?? toolIndices[0];
-  }
-
-  for (let i = toolIndices.length - 1; i >= 0; i--) {
-    if (toolIndices[i] < currentFocused) {
-      return toolIndices[i];
+  for (let i = 0; i < visibleTurns.length; i += 1) {
+    const item = visibleTurns[i]!;
+    if (!turnHasToolsOrDiffs(item.turn)) continue;
+    const idx = item.index;
+    if (first === null) first = idx;
+    last = idx;
+    if (currentFocused !== null) {
+      if (firstAfter === null && idx > currentFocused) {
+        firstAfter = idx;
+      }
+      if (idx < currentFocused) {
+        lastBefore = idx;
+      }
     }
   }
-  return toolIndices[toolIndices.length - 1];
+
+  if (first === null || last === null) return null;
+  if (currentFocused === null) {
+    return direction === "next" ? first : last;
+  }
+  return direction === "next" ? (firstAfter ?? first) : (lastBefore ?? last);
 }

@@ -55,6 +55,18 @@ describe("transcript-search", () => {
     expect(turnMatchesQuery(SAMPLE_TURNS[0]!, "nonexistent")).toBe(false);
   });
 
+  test("cached search corpus does not match across distinct field boundaries and refreshes on mutation", () => {
+    const boundaryTurn: CompletedTurn = {
+      prompt: "end-of-foo",
+      reply: "bar-at-start",
+    };
+    expect(turnMatchesQuery(boundaryTurn, "foobar")).toBe(false);
+    expect(turnMatchesQuery(boundaryTurn, "end-of-foo")).toBe(true);
+
+    boundaryTurn.reply = "updated-foobar-reply";
+    expect(turnMatchesQuery(boundaryTurn, "foobar")).toBe(true);
+  });
+
   test("filterCompletedTurns preserves original turn indices", () => {
     const filtered = filterCompletedTurns(SAMPLE_TURNS, "115 tests");
     expect(filtered).toEqual([{ turn: SAMPLE_TURNS[1]!, index: 1 }]);
