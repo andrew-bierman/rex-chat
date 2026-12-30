@@ -1,11 +1,9 @@
 "use client";
 
 import { cn } from "@/lib/utils";
-import { motion } from "motion/react";
 import {
   type CSSProperties,
   type ElementType,
-  type JSX,
   memo,
   useMemo,
 } from "react";
@@ -18,47 +16,62 @@ export type TextShimmerProps = {
   spread?: number;
 };
 
+const DEFAULT_DURATION_SECONDS = 2;
+
+export function computeShimmerSpread(
+  text: string | undefined,
+  spread: number,
+): number {
+  const safeSpread = Number.isFinite(spread) && spread > 0 ? spread : 0;
+  return (text?.length ?? 0) * safeSpread;
+}
+
+export function normalizeShimmerDuration(duration: number): number {
+  return Number.isFinite(duration) && duration > 0
+    ? duration
+    : DEFAULT_DURATION_SECONDS;
+}
+
+export function buildShimmerStyle(
+  text: string | undefined,
+  duration: number,
+  spread: number,
+): CSSProperties {
+  const dynamicSpread = computeShimmerSpread(text, spread);
+  const safeDuration = normalizeShimmerDuration(duration);
+  return {
+    "--spread": `${dynamicSpread}px`,
+    "--shimmer-duration": `${safeDuration}s`,
+    backgroundImage:
+      "var(--bg), linear-gradient(var(--color-muted-foreground), var(--color-muted-foreground))",
+  } as CSSProperties;
+}
+
 const ShimmerComponent = ({
   children,
   as: Component = "p",
   className,
-  duration = 2,
+  duration = DEFAULT_DURATION_SECONDS,
   spread = 2,
 }: TextShimmerProps) => {
-  const MotionComponent = motion.create(
-    Component as keyof JSX.IntrinsicElements
-  );
-
-  const dynamicSpread = useMemo(
-    () => (children?.length ?? 0) * spread,
-    [children, spread]
+  const style = useMemo(
+    () => buildShimmerStyle(children, duration, spread),
+    [children, duration, spread],
   );
 
   return (
-    <MotionComponent
-      animate={{ backgroundPosition: "0% center" }}
+    <Component
       className={cn(
-        "relative inline-block bg-[length:250%_100%,auto] bg-clip-text text-transparent",
+        "rat-shimmer relative inline-block bg-[length:250%_100%,auto] bg-clip-text text-transparent",
         "[--bg:linear-gradient(90deg,#0000_calc(50%-var(--spread)),var(--color-background),#0000_calc(50%+var(--spread)))] [background-repeat:no-repeat,padding-box]",
-        className
+        className,
       )}
-      initial={{ backgroundPosition: "100% center" }}
-      style={
-        {
-          "--spread": `${dynamicSpread}px`,
-          backgroundImage:
-            "var(--bg), linear-gradient(var(--color-muted-foreground), var(--color-muted-foreground))",
-        } as CSSProperties
-      }
-      transition={{
-        repeat: Number.POSITIVE_INFINITY,
-        duration,
-        ease: "linear",
-      }}
+      style={style}
     >
       {children}
-    </MotionComponent>
+    </Component>
   );
 };
 
 export const Shimmer = memo(ShimmerComponent);
+Shimmer.displayName = "Shimmer";
