@@ -8,6 +8,7 @@ import {
   jsonResponse,
   parseCookies,
   parseRequestUrl,
+  readCookie,
   readJsonBody,
   securityHeaders,
   serveBridgeAsset,
@@ -126,6 +127,16 @@ describe("parseCookies", () => {
 
   test("skips parts without '=' or leading '=' and lets later duplicates win", () => {
     expect(parseCookies("novalue;=orphan; a=1; a=2; empty=")).toEqual({ a: "2", empty: "" });
+  });
+
+  test("readCookie matches parseCookies without map allocation, including whitespace and duplicates", () => {
+    expect(readCookie(null, "rat_panel")).toBeNull();
+    expect(readCookie("", "rat_panel")).toBeNull();
+    expect(readCookie(" rat_panel_extra = no ; rat_panel = first ; other=1 ; rat_panel = second ", "rat_panel")).toBe(
+      "second",
+    );
+    expect(readCookie("theme=dark; rat_panel_prefix=123", "rat_panel")).toBeNull();
+    expect(readCookie("rat_panel=", "rat_panel")).toBe("");
   });
 });
 
