@@ -34,18 +34,73 @@ impl io::Write for ByteCounter {
     }
 }
 
-fn checked_json_byte_len<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<usize> {
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
+struct BoundedByteCounter {
+    count: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
+        if self.count > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::other("byte limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn checked_json_byte_len_exceeds<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> serde_json::Result<bool> {
+    let mut counter = BoundedByteCounter {
+        count: 0,
+        limit,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(counter.count > limit),
+        Err(_) if counter.exceeded => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn json_byte_len<T: Serialize + ?Sized>(value: &T) -> usize {
-    checked_json_byte_len(value).unwrap_or(0)
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+/// Exact byte length of `serde_json::to_writer` for a `&str` without setting up
+/// a `Serializer`: `serde_json` escapes only `0x00..=0x1F`, `'"'`, and `'\\'`.
+#[inline]
+fn fast_json_str_byte_len(text: &str) -> usize {
+    let mut extra = 2usize;
+    for &byte in text.as_bytes() {
+        if byte < 0x20 {
+            extra += if matches!(byte, b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r') {
+                1
+            } else {
+                5
+            };
+        } else if byte == b'"' || byte == b'\\' {
+            extra += 1;
+        }
+    }
+    text.len() + extra
 }
 
 enum QueuedEvent {
     AssistantText(String),
+    RichBlock(Value),
     Json(Value),
 }
 
@@ -53,7 +108,9 @@ impl QueuedEvent {
     fn byte_len(&self) -> usize {
         match self {
             // `{"kind":"assistant_text","text":` (32 bytes) + json_string + `}` (1 byte)
-            Self::AssistantText(text) => 33 + json_byte_len(text.as_str()),
+            Self::AssistantText(text) => 33 + fast_json_str_byte_len(text),
+            // `{"kind":"rich_content","block":` (31 bytes) + block + `}` (1 byte)
+            Self::RichBlock(block) => 32 + json_byte_len(block),
             Self::Json(value) => json_byte_len(value),
         }
     }
@@ -63,6 +120,12 @@ impl QueuedEvent {
             Self::AssistantText(text) => {
                 out.extend_from_slice(br#"{"kind":"assistant_text","text":"#);
                 serde_json::to_writer(&mut *out, text.as_str())?;
+                out.push(b'}');
+                Ok(())
+            }
+            Self::RichBlock(block) => {
+                out.extend_from_slice(br#"{"kind":"rich_content","block":"#);
+                serde_json::to_writer(&mut *out, block)?;
                 out.push(b'}');
                 Ok(())
             }
@@ -131,6 +194,7 @@ impl Evicted {
     fn add(&mut self, event: QueuedEvent) {
         match event {
             QueuedEvent::AssistantText(text) => self.text.push_str(&text),
+            QueuedEvent::RichBlock(_) => self.lost = true,
             QueuedEvent::Json(value) => match value["kind"].as_str() {
                 Some("assistant_text") => {
                     self.text
@@ -246,7 +310,7 @@ impl Interaction {
         let mut option_ids = HashSet::new();
         if turn.permissions.len() >= 8
             || request.options.is_empty()
-            || checked_json_byte_len(&request)? > MAX_EVENT_BYTES
+            || checked_json_byte_len_exceeds(&request, MAX_EVENT_BYTES)?
             || request.options.iter().any(|option| {
                 option.option_id.0.is_empty() || !option_ids.insert(&option.option_id)
             })
@@ -562,38 +626,52 @@ impl Turn {
             return;
         }
 
+        let plain_str_bytes = plain_text(&block).map(fast_json_str_byte_len);
         // Agents stream text a few characters at a time, so a long answer has far
         // more chunks than the block limit. Past it, chunks extend the last block.
         let extends = budget.blocks >= MAX_BLOCKS
-            && plain_text(&block).is_some()
+            && plain_str_bytes.is_some()
             && self.blocks.last().is_some_and(|last| {
                 last["source"] == block["source"] && plain_text(last).is_some()
             });
-        let mut bytes = if extends {
-            json_byte_len(&block["content"]["text"])
-        } else {
-            json_byte_len(&block)
+        // `{"content":{"text":...,"type":"text"},"source":"..."}` = 47 + source.len() + str_bytes.
+        let full_block_bytes = match (plain_str_bytes, block["source"].as_str()) {
+            (Some(str_bytes), Some(source)) if block.as_object().is_some_and(|m| m.len() == 2) => {
+                47 + source.len() + str_bytes
+            }
+            _ => json_byte_len(&block),
         };
+        let mut bytes = if extends {
+            plain_str_bytes.unwrap_or(full_block_bytes)
+        } else {
+            full_block_bytes
+        };
+        let mut rich_block_bytes = full_block_bytes;
         if !assistant_text && bytes > MAX_RICH_EVENT {
             block = json!({"source":block["source"], "notice":"Content exceeds Rat’s per-block display limit."});
             bytes = json_byte_len(&block);
+            rich_block_bytes = bytes;
         }
         // Text that cannot extend a block, such as an answer resuming after a tool
         // call, still gets its own; the byte limit bounds those.
-        let too_many =
-            !assistant_text && budget.blocks >= MAX_BLOCKS && plain_text(&block).is_none();
+        let too_many = !assistant_text && budget.blocks >= MAX_BLOCKS && plain_str_bytes.is_none();
         if budget.bytes + bytes > limit || too_many {
             budget.limited = true;
             if assistant_text {
                 const NOTICE: &str = "\n\n[Additional answer text exceeds Rat’s turn limit.]";
+                let notice_event_bytes = 33 + fast_json_str_byte_len(NOTICE);
                 self.reply.push_str(NOTICE);
-                self.push_event(QueuedEvent::AssistantText(NOTICE.to_owned()));
+                self.push_event_sized(
+                    notice_event_bytes,
+                    QueuedEvent::AssistantText(NOTICE.to_owned()),
+                );
                 self.blocks
                     .push(json!({"source":"assistant","content":{"type":"text","text":NOTICE}}));
             } else {
                 let notice = json!({"source":"assistant", "notice":"Additional rich content exceeds Rat’s turn limit."});
+                let notice_bytes = json_byte_len(&notice);
                 self.blocks.push(notice.clone());
-                self.event(json!({"kind":"rich_content", "block":notice}));
+                self.push_event_sized(32 + notice_bytes, QueuedEvent::RichBlock(notice));
             }
             return;
         }
@@ -601,18 +679,28 @@ impl Turn {
         budget.blocks += 1;
         if assistant_text {
             if let Some(text) = block["content"]["text"].as_str() {
+                let str_bytes = plain_str_bytes.unwrap_or_else(|| fast_json_str_byte_len(text));
                 if text.as_bytes().contains(&0) {
                     self.reply.push_str(&text.replace('\0', "\u{fffd}"));
                 } else {
                     self.reply.push_str(text);
                 }
                 // Keep the legacy text event shape during an owner upgrade.
-                self.push_event(QueuedEvent::AssistantText(text.to_owned()));
+                self.push_event_sized(33 + str_bytes, QueuedEvent::AssistantText(text.to_owned()));
             }
-        } else {
-            self.event(json!({"kind":"rich_content", "block":block}));
-        }
-        if extends {
+            if extends {
+                if let (Some(text), Some(Value::String(last))) = (
+                    plain_text(&block),
+                    self.blocks
+                        .last_mut()
+                        .and_then(|last| last.pointer_mut("/content/text")),
+                ) {
+                    last.push_str(text);
+                    return;
+                }
+            }
+            self.blocks.push(block);
+        } else if extends {
             if let (Some(text), Some(Value::String(last))) = (
                 plain_text(&block),
                 self.blocks
@@ -620,10 +708,15 @@ impl Turn {
                     .and_then(|last| last.pointer_mut("/content/text")),
             ) {
                 last.push_str(text);
+                self.push_event_sized(32 + rich_block_bytes, QueuedEvent::RichBlock(block));
                 return;
             }
+            self.push_event_sized(32 + rich_block_bytes, QueuedEvent::RichBlock(block.clone()));
+            self.blocks.push(block);
+        } else {
+            self.push_event_sized(32 + rich_block_bytes, QueuedEvent::RichBlock(block.clone()));
+            self.blocks.push(block);
         }
-        self.blocks.push(block);
     }
 
     fn event(&mut self, event: Value) {
@@ -632,6 +725,10 @@ impl Turn {
 
     fn push_event(&mut self, event: QueuedEvent) {
         let bytes = event.byte_len();
+        self.push_event_sized(bytes, event);
+    }
+
+    fn push_event_sized(&mut self, bytes: usize, event: QueuedEvent) {
         self.cursor += 1;
         if bytes > MAX_RICH_EVENT + MAX_EVENT_BYTES {
             for (_, event) in self.events.drain(..) {
@@ -851,8 +948,10 @@ mod tests {
             "",
             "hello world",
             "line1\n\"quoted\"\\path\t🚀",
+            "\x00\x07\x08\x0c\r\n\x1f/slash<tag>\u{2028}\u{2029}",
             "x".repeat(2048).as_str(),
         ] {
+            assert_eq!(fast_json_str_byte_len(text), json_byte_len(text));
             let queued = QueuedEvent::AssistantText(text.to_owned());
             let mut buf = Vec::new();
             queued.write_json(&mut buf).unwrap();
@@ -860,6 +959,22 @@ mod tests {
             let parsed: Value = serde_json::from_slice(&buf).unwrap();
             assert_eq!(parsed, json!({"kind": "assistant_text", "text": text}));
         }
+
+        for source in ["assistant", "thought", "user_echo"] {
+            let block = json!({"source": source, "content": {"type": "text", "text": "hello \"world\"\n🚀"}});
+            let str_bytes = fast_json_str_byte_len("hello \"world\"\n🚀");
+            assert_eq!(47 + source.len() + str_bytes, json_byte_len(&block));
+            let rich = QueuedEvent::RichBlock(block.clone());
+            let mut buf = Vec::new();
+            rich.write_json(&mut buf).unwrap();
+            assert_eq!(rich.byte_len(), buf.len());
+            let parsed: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(parsed, json!({"kind": "rich_content", "block": block}));
+        }
+
+        let big = json!({"payload": "x".repeat(MAX_EVENT_BYTES + 128)});
+        assert!(checked_json_byte_len_exceeds(&big, MAX_EVENT_BYTES).unwrap());
+        assert!(!checked_json_byte_len_exceeds(&json!({"ok": true}), MAX_EVENT_BYTES).unwrap());
     }
 
     #[test]

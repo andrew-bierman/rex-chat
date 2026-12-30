@@ -10,8 +10,35 @@ export interface SearchCommandOptions {
   json: boolean;
 }
 
+const STAT_CONCURRENCY = 16;
+const CONTROL_OR_WS_RE = /[\s\p{Cc}]+/gu;
+
 /** One chat's name comes from a file, so keep control characters out of the terminal. */
-const oneLine = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
+function oneLine(text: string): string {
+  const len = text.length;
+  let cleanAscii = len > 0 && text.charCodeAt(0) > 32 && text.charCodeAt(len - 1) > 32;
+  if (cleanAscii) {
+    let prevSpace = false;
+    for (let i = 0; i < len; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code < 32 || code >= 127) {
+        cleanAscii = false;
+        break;
+      }
+      if (code === 32) {
+        if (prevSpace) {
+          cleanAscii = false;
+          break;
+        }
+        prevSpace = true;
+      } else {
+        prevSpace = false;
+      }
+    }
+    if (cleanAscii) return text;
+  }
+  return text.replace(CONTROL_OR_WS_RE, " ").trim();
+}
 
 /** Searches the saved chats directly, so it works without a running service. */
 export async function runSearchCommand(options: SearchCommandOptions): Promise<string> {
@@ -20,12 +47,25 @@ export async function runSearchCommand(options: SearchCommandOptions): Promise<s
   const ids = listStateDirs(sessionsDir);
   if (ids === null) throw new Error(`Cannot read ${sessionsDir}.`);
   const journals = new JournalStore(sessionsDir);
+  const slots = new Array<SearchSource | null>(ids.length).fill(null);
+  let nextIndex = 0;
+  const workerCount = Math.min(STAT_CONCURRENCY, ids.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < ids.length) {
+        const idx = nextIndex++;
+        const id = ids[idx]!;
+        const updatedAtMs = await journals.updatedAt(id);
+        if (updatedAtMs !== null) {
+          slots[idx] = { id, updatedAtMs, read: async () => (await journals.read(id))?.turns ?? [] };
+        }
+      }
+    }),
+  );
   const sources: SearchSource[] = [];
-  for (const id of ids) {
-    const updatedAtMs = await journals.updatedAt(id);
-    if (updatedAtMs !== null) {
-      sources.push({ id, updatedAtMs, read: async () => (await journals.read(id))?.turns ?? [] });
-    }
+  for (let i = 0; i < slots.length; i += 1) {
+    const src = slots[i];
+    if (src !== null) sources.push(src);
   }
   const { results, more } = await searchSources(sources, terms, { limit: options.limit, hits: 3 });
   const chats = results.map(({ id, updatedAtMs, matches, hits }) => {

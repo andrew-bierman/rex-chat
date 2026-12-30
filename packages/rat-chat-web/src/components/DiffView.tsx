@@ -1,21 +1,94 @@
 import type { ToolContent } from "@/api/types";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import {
+  highlightCodeCached,
+  languageFromPath,
+  type HighlightTokenKind,
+} from "@/lib/code-highlight";
+import {
   computeLineDiff,
   formatUnifiedDiffText,
+  pairSplitDiffLines,
   type DiffLine,
 } from "@/lib/diff-cache";
-import { ChevronDownIcon, FileDiffIcon, UnfoldVerticalIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  Columns2Icon,
+  FileDiffIcon,
+  Rows3Icon,
+  UnfoldVerticalIcon,
+  WrapTextIcon,
+} from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { CopyButton } from "./CopyButton";
 import { useGlobalToolExpand } from "./tool-block-state";
 
-function DiffLineRow({ line }: { line: DiffLine }) {
+const TOKEN_CLASS: Record<HighlightTokenKind, string> = {
+  plain: "",
+  keyword: "rat-tok-kw",
+  string: "rat-tok-str",
+  number: "rat-tok-num",
+  comment: "rat-tok-com",
+  type: "rat-tok-type",
+  function: "rat-tok-fn",
+  property: "rat-tok-prop",
+  operator: "rat-tok-op",
+  punctuation: "rat-tok-punc",
+  add: "rat-tok-add",
+  remove: "rat-tok-del",
+  hunk: "rat-tok-hunk",
+};
+
+function renderLineContent(line: DiffLine, language?: string) {
+  if (line.inlineSpans && line.inlineSpans.length > 0) {
+    const highlightBg =
+      line.kind === "add"
+        ? "bg-emerald-500/30 dark:bg-emerald-400/28 rounded-[2px]"
+        : "bg-rose-500/30 dark:bg-rose-400/28 rounded-[2px]";
+    return line.inlineSpans.map((span, idx) =>
+      span.changed ? (
+        <mark className={`bg-transparent text-inherit ${highlightBg}`} key={idx}>
+          {span.text}
+        </mark>
+      ) : (
+        <span key={idx}>{span.text}</span>
+      ),
+    );
+  }
+
+  if (language && line.text) {
+    const tokens = highlightCodeCached(line.text, language).lines[0];
+    if (tokens && tokens.length > 0) {
+      return tokens.map((tok, idx) =>
+        tok.kind === "plain" ? (
+          tok.text
+        ) : (
+          <span className={TOKEN_CLASS[tok.kind]} key={idx}>
+            {tok.text}
+          </span>
+        ),
+      );
+    }
+  }
+
+  return line.text || " ";
+}
+
+function DiffLineRow({
+  line,
+  language,
+  wrapped,
+}: {
+  line: DiffLine;
+  language?: string;
+  wrapped: boolean;
+}) {
   const rowBg =
     line.kind === "add"
       ? "bg-emerald-500/12 text-emerald-950 dark:text-emerald-100"
@@ -42,14 +115,71 @@ function DiffLineRow({ line }: { line: DiffLine }) {
       <span className={`w-4 shrink-0 select-none text-center font-semibold ${markerColor}`}>
         {marker}
       </span>
-      <span className="min-w-0 flex-1 whitespace-pre px-1.5">{line.text || " "}</span>
+      <span
+        className={
+          wrapped
+            ? "min-w-0 flex-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-1.5"
+            : "min-w-0 flex-1 whitespace-pre px-1.5"
+        }
+      >
+        {renderLineContent(line, language)}
+      </span>
+    </div>
+  );
+}
+
+function SplitDiffCell({
+  line,
+  side,
+  language,
+  wrapped,
+}: {
+  line: DiffLine | null;
+  side: "left" | "right";
+  language?: string;
+  wrapped: boolean;
+}) {
+  if (!line) {
+    return (
+      <div className="flex min-w-0 flex-1 bg-muted/25 font-mono text-[11px] leading-[1.45]">
+        <span className="w-8 shrink-0 select-none border-r border-border/40 px-1 text-right text-[10px]" />
+        <span className="min-w-0 flex-1 px-1.5">&nbsp;</span>
+      </div>
+    );
+  }
+
+  const rowBg =
+    line.kind === "add"
+      ? "bg-emerald-500/12 text-emerald-950 dark:text-emerald-100"
+      : line.kind === "remove"
+        ? "bg-rose-500/12 text-rose-950 dark:text-rose-100"
+        : "text-foreground/85";
+  const lineNumber = side === "left" ? line.oldLine : line.newLine;
+
+  return (
+    <div className={`flex min-w-0 flex-1 font-mono text-[11px] leading-[1.45] ${rowBg}`}>
+      <span className="w-8 shrink-0 select-none border-r border-border/50 px-1 text-right text-[10px] text-muted-foreground/55">
+        {lineNumber ?? ""}
+      </span>
+      <span
+        className={
+          wrapped
+            ? "min-w-0 flex-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-1.5"
+            : "min-w-0 flex-1 whitespace-pre overflow-x-auto px-1.5"
+        }
+      >
+        {renderLineContent(line, language)}
+      </span>
     </div>
   );
 }
 
 export const DiffView = memo(function DiffView({ tool }: { tool: ToolContent }) {
   const [expandedGaps, setExpandedGaps] = useState<Record<number, boolean>>({});
+  const [splitView, setSplitView] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
   const hasContent = Boolean(tool.oldText || tool.newText);
+  const language = useMemo(() => languageFromPath(tool.path), [tool.path]);
 
   const diff = useMemo(
     () =>
@@ -94,14 +224,48 @@ export const DiffView = memo(function DiffView({ tool }: { tool: ToolContent }) 
               -{diff.removed}
             </Badge>
           )}
-          <ChevronDownIcon className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
+          <ChevronDownIcon className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/tool:rotate-180 group-data-[state=open]:rotate-180" />
         </CollapsibleTrigger>
-        {copyText && <CopyButton label="Copy diff" text={copyText} />}
+        <div className="flex shrink-0 items-center gap-0.5">
+          {hasContent && open && (
+            <>
+              <Button
+                aria-label={splitView ? "Switch to unified diff" : "Switch to split diff"}
+                aria-pressed={splitView}
+                className="hidden sm:inline-flex size-6 rounded"
+                onClick={() => setSplitView((prev) => !prev)}
+                size="icon"
+                title={splitView ? "Unified diff view" : "Side-by-side split diff view"}
+                type="button"
+                variant={splitView ? "secondary" : "ghost"}
+              >
+                {splitView ? (
+                  <Rows3Icon className="size-3.5" />
+                ) : (
+                  <Columns2Icon className="size-3.5" />
+                )}
+              </Button>
+              <Button
+                aria-label={wrapped ? "Disable diff word wrap" : "Enable diff word wrap"}
+                aria-pressed={wrapped}
+                className="size-6 rounded"
+                onClick={() => setWrapped((prev) => !prev)}
+                size="icon"
+                title={wrapped ? "Word wrap: on" : "Word wrap: off"}
+                type="button"
+                variant={wrapped ? "secondary" : "ghost"}
+              >
+                <WrapTextIcon className="size-3.5" />
+              </Button>
+            </>
+          )}
+          {copyText && <CopyButton label="Copy diff" text={copyText} />}
+        </div>
       </div>
 
       {hasContent && (
         <CollapsibleContent className="border-t border-border/60 bg-background/40">
-          <div className="max-h-96 overflow-auto py-1">
+          <div className={`max-h-96 py-1 ${wrapped ? "overflow-y-auto overflow-x-hidden" : "overflow-auto"}`}>
             {diff.segments.map((segment, segIdx) => {
               if (segment.kind === "gap" && !expandedGaps[segIdx]) {
                 return (
@@ -118,10 +282,34 @@ export const DiffView = memo(function DiffView({ tool }: { tool: ToolContent }) 
                   </button>
                 );
               }
+              if (splitView) {
+                const rows = pairSplitDiffLines(segment.lines);
+                return rows.map((row, rowIdx) => (
+                  <div
+                    className="flex divide-x divide-border/50"
+                    key={`split-${segIdx}-${rowIdx}`}
+                  >
+                    <SplitDiffCell
+                      language={language}
+                      line={row.left}
+                      side="left"
+                      wrapped={wrapped}
+                    />
+                    <SplitDiffCell
+                      language={language}
+                      line={row.right}
+                      side="right"
+                      wrapped={wrapped}
+                    />
+                  </div>
+                ));
+              }
               return segment.lines.map((line, lineIdx) => (
                 <DiffLineRow
                   key={`line-${segIdx}-${lineIdx}`}
+                  language={language}
                   line={line}
+                  wrapped={wrapped}
                 />
               ));
             })}
