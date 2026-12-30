@@ -20,8 +20,10 @@ export interface LoggedHostEvent {
 export class HostEventLog {
   /** Ids from an earlier service process must not match positions in this one. */
   private readonly epoch: string;
-  private readonly entries: LoggedHostEvent[] = [];
+  private readonly buffer: Array<LoggedHostEvent | undefined>;
   private readonly listeners = new Set<() => void>();
+  private start = 0;
+  private size = 0;
   private lastSeq = 0;
 
   constructor(
@@ -29,6 +31,7 @@ export class HostEventLog {
     epoch = crypto.randomBytes(6).toString("hex"),
   ) {
     this.epoch = epoch;
+    this.buffer = capacity > 0 ? new Array<LoggedHostEvent | undefined>(capacity) : [];
   }
 
   get head(): number {
@@ -42,19 +45,41 @@ export class HostEventLog {
   append(event: HostSseEvent): void {
     this.lastSeq += 1;
     const seq = this.lastSeq;
-    this.entries.push({
+    const entry: LoggedHostEvent = {
       seq,
       frame: `id: ${this.id(seq)}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
-    });
-    if (this.entries.length > this.capacity) this.entries.shift();
+    };
+    if (this.capacity > 0) {
+      const writeIdx = (this.start + this.size) % this.capacity;
+      this.buffer[writeIdx] = entry;
+      if (this.size < this.capacity) {
+        this.size += 1;
+      } else {
+        this.start = (this.start + 1) % this.capacity;
+      }
+    }
+
+    if (this.listeners.size === 0) return;
+    if (this.listeners.size === 1) {
+      const only = this.listeners.values().next().value;
+      only?.();
+      return;
+    }
     for (const listener of [...this.listeners]) listener();
   }
 
   /** The events after `seq`, or null when some of them are no longer held. */
   since(seq: number): LoggedHostEvent[] | null {
-    const oldest = this.lastSeq - this.entries.length + 1;
+    const oldest = this.lastSeq - this.size + 1;
     if (seq > this.lastSeq || seq < oldest - 1) return null;
-    return this.entries.slice(seq - oldest + 1);
+    const skip = seq - oldest + 1;
+    const remaining = this.size - skip;
+    if (remaining <= 0) return [];
+    const out = new Array<LoggedHostEvent>(remaining);
+    for (let i = 0; i < remaining; i += 1) {
+      out[i] = this.buffer[(this.start + skip + i) % this.capacity]!;
+    }
+    return out;
   }
 
   id(seq: number): string {
