@@ -6,10 +6,18 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { streamingRehypePlugins } from "@/lib/streaming-markdown";
 import { cn } from "@/lib/utils";
 import { BrainIcon, ChevronDownIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
-import { createContext, memo, useContext, useEffect, useState } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+} from "react";
 import { Streamdown } from "streamdown";
 import { Shimmer } from "./shimmer";
 
@@ -41,6 +49,29 @@ export type ReasoningProps = ComponentProps<typeof Collapsible> & {
 const AUTO_CLOSE_DELAY = 1000;
 const MS_IN_S = 1000;
 
+export function computeReasoningDurationSeconds(
+  startTimeMs: number,
+  endTimeMs: number,
+): number {
+  const elapsedMs = Math.max(0, endTimeMs - startTimeMs);
+  return Math.max(1, Math.ceil(elapsedMs / MS_IN_S));
+}
+
+export function formatThinkingLabel(
+  isStreaming: boolean,
+  duration?: number,
+): string {
+  if (isStreaming || duration === 0) {
+    return "Thinking...";
+  }
+  if (duration === undefined) {
+    return "Thought for a few seconds";
+  }
+  return duration === 1
+    ? "Thought for 1 second"
+    : `Thought for ${duration} seconds`;
+}
+
 export const Reasoning = memo(
   ({
     className,
@@ -62,45 +93,46 @@ export const Reasoning = memo(
       defaultProp: undefined,
     });
 
-    const [hasAutoClosed, setHasAutoClosed] = useState(false);
-    const [startTime, setStartTime] = useState<number | null>(null);
+    const hasAutoClosedRef = useRef(false);
+    const startTimeRef = useRef<number | null>(null);
 
-    // Track duration when streaming starts and ends
+    // Track duration when streaming starts and ends without extra state renders
     useEffect(() => {
       if (isStreaming) {
-        if (startTime === null) {
-          setStartTime(Date.now());
+        if (startTimeRef.current === null) {
+          startTimeRef.current = Date.now();
         }
-      } else if (startTime !== null) {
-        setDuration(Math.ceil((Date.now() - startTime) / MS_IN_S));
-        setStartTime(null);
+      } else if (startTimeRef.current !== null) {
+        setDuration(
+          computeReasoningDurationSeconds(startTimeRef.current, Date.now()),
+        );
+        startTimeRef.current = null;
       }
-    }, [isStreaming, startTime, setDuration]);
+    }, [isStreaming, setDuration]);
 
-    // Auto-open when streaming starts, auto-close when streaming ends (once only)
+    // Auto-close once after streaming ends
     useEffect(() => {
-      if (defaultOpen && !isStreaming && isOpen && !hasAutoClosed) {
+      if (defaultOpen && !isStreaming && isOpen && !hasAutoClosedRef.current) {
         // Add a small delay before closing to allow user to see the content
         const timer = setTimeout(() => {
+          hasAutoClosedRef.current = true;
           setIsOpen(false);
-          setHasAutoClosed(true);
         }, AUTO_CLOSE_DELAY);
 
         return () => clearTimeout(timer);
       }
-    }, [isStreaming, isOpen, defaultOpen, setIsOpen, hasAutoClosed]);
+    }, [isStreaming, isOpen, defaultOpen, setIsOpen]);
 
-    const handleOpenChange = (newOpen: boolean) => {
-      setIsOpen(newOpen);
-    };
+    const contextValue = useMemo<ReasoningContextValue>(
+      () => ({ isStreaming, isOpen, setIsOpen, duration }),
+      [isStreaming, isOpen, setIsOpen, duration],
+    );
 
     return (
-      <ReasoningContext.Provider
-        value={{ isStreaming, isOpen, setIsOpen, duration }}
-      >
+      <ReasoningContext.Provider value={contextValue}>
         <Collapsible
           className={cn("not-prose mb-4", className)}
-          onOpenChange={handleOpenChange}
+          onOpenChange={setIsOpen}
           open={isOpen}
           {...props}
         >
@@ -116,13 +148,11 @@ export type ReasoningTriggerProps = ComponentProps<typeof CollapsibleTrigger> & 
 };
 
 const defaultGetThinkingMessage = (isStreaming: boolean, duration?: number) => {
+  const label = formatThinkingLabel(isStreaming, duration);
   if (isStreaming || duration === 0) {
-    return <Shimmer duration={1}>Thinking...</Shimmer>;
+    return <Shimmer duration={1}>{label}</Shimmer>;
   }
-  if (duration === undefined) {
-    return <p>Thought for a few seconds</p>;
-  }
-  return <p>Thought for {duration} seconds</p>;
+  return <p>{label}</p>;
 };
 
 export const ReasoningTrigger = memo(
@@ -139,9 +169,10 @@ export const ReasoningTrigger = memo(
       >
         {children ?? (
           <>
-            <BrainIcon className="size-4" />
+            <BrainIcon aria-hidden="true" className="size-4" />
             {getThinkingMessage(isStreaming, duration)}
             <ChevronDownIcon
+              aria-hidden="true"
               className={cn(
                 "size-4 transition-transform",
                 isOpen ? "rotate-180" : "rotate-0"
@@ -170,7 +201,9 @@ export const ReasoningContent = memo(
       )}
       {...props}
     >
-      <Streamdown {...props}>{children}</Streamdown>
+      <Streamdown rehypePlugins={streamingRehypePlugins}>
+        {children}
+      </Streamdown>
     </CollapsibleContent>
   )
 );
