@@ -148,7 +148,8 @@ Every request opens a new `AF_UNIX` connection to `<state-dir>/sock`, writes one
 
 Both the single-session ACP bridge (`server.ts`) and `rat-service` (`service.ts`) share `OwnerSessionController` to manage one owner connection:
 
-- **Coalesced polling (`sync()`)**: Uses a `syncInFlight` promise so concurrent `GET /api/state`, SSE polls, and mutation pre-checks share one round-trip. Polls `owner.events(undefined, 0)`, updates `turn` and `status` (`settledStatus`), and drains paginated `owner.replay()` once a turn completes.
+- **Coalesced polling (`sync()`)**: Uses a `syncInFlight` promise so concurrent `GET /api/state`, SSE polls, and mutation pre-checks share one round-trip. Reads the live turn through `LiveTurnReader`, updates `turn` and `status` (`settledStatus`), and drains paginated `owner.replay()` once a turn completes.
+- **Incremental live turn (`live-turn.ts`)**: `LiveTurnReader` holds the latest turn and asks only for what was added (`events` with `turn_id` and `cursor`), so a poll costs the same however long the reply is, and a finished turn is not sent again. Each event moves the cursor by one, so a reply whose event count does not match its cursor is not trusted. That, `dropped`, a refused turn ID, or more than `MAX_ADDED_EVENTS` (256) added events leads to a full read at cursor zero. So does a turn that last moved by more than the 128 events the owner queues, since the owner would send all of it anyway.
 - **Early history during an active turn**: If a client attaches while a long turn is already running, `sync()` runs one best-effort `loadHistory({ timeoutMs: EARLY_HISTORY_TIMEOUT_MS })` (1,000 ms) per turn ID so prior conversation turns display immediately without blocking live updates.
 - **Optimistic concurrency (`revision`)**: Every mutation (`send`, `permission`, `stop`) increments `revision`. On the loopback bridge (`requireRevision: true`), stale or missing `revision` returns `409 Conflict`; on `/v1/sessions/:id/send`, `revision` is optional unless supplied (still required for `permission` and `stop`).
 - **Pre-send vs. uncertain failures**: Prompt text is validated locally (`MAX_PROMPT_BYTES = 64 KiB`, no NUL, `isWellFormed()`, max 8 attachments) before marking `pending`. If `owner.submit()` fails with an error in `PRE_SEND_ERRORS` or `undeliveredReason()` (`limit` or socket `gone`), `submission` is marked `"rejected"` and the composer remains usable. Any other transport/protocol failure marks `submission = "uncertain"` and sets `blocked = true` so a user cannot accidentally double-send an ambiguous prompt.
@@ -187,9 +188,12 @@ Both the single-session ACP bridge (`server.ts`) and `rat-service` (`service.ts`
   - Caches `meta.json` by `mtimeMs`/`size`, prunes deleted directories and disposes their controllers, skips IDs currently in `creating`, and emits offline `SessionSummary` entries for saved sessions without a live socket.
   - A background timer (`hostPollMs = 1_000 ms`) refreshes sessions whenever at least one client is listening on `/v1/events`.
 - **`service-spawner.ts`**: Handles `POST /v1/sessions` by creating a `chat-<uuid8>` state directory (`0700`), writing `meta.json`, spawning detached `rat-rex-owner <stateDir> create <preset.command...>`, and racing `owner.discover()` (50 ms polling) against child `error`/`exit` up to `ownerStartTimeoutMs` (30s). On failure, kills the child, disposes the controller, and removes `stateDir` so no orphan session remains.
+- **`service-resume.ts`**: Handles `POST /v1/sessions/:id/resume` by running `rat-rex-owner <stateDir> resume` when no owner is listening. Concurrent requests share one start, and an owner that `rat-chat` started at the same moment is used instead. `RAT_ORIGIN_BLOCK` is set to the block in the journal header, so the service may run in another pane of the same Rex session. A failure never removes the session.
 - **`service-sse.ts`**: Implements `serveHostEvents` (`/v1/events`) and `serveSessionEvents` (`/v1/sessions/:id/events`) with keepalives, backpressure handling, and token-rotation eviction.
 - **`host-event-log.ts`**: Holds the last 1,024 host events. Each `/v1/events` stream keeps only a position in it, so a full client queue delays events instead of losing them, and `Last-Event-ID` resumes after a disconnect.
 - **`state-delta.ts`**: Encodes `/v1/sessions/:id/events?delta=1` frames relative to the previous frame, with history ids that survive a service restart.
+- **`service-history.ts`**: Serves `/v1/search` and `/v1/sessions/:id/history` from the journals on disk, so neither depends on a running owner. `history-search.ts` matches and builds snippets, and `search-cli.ts` is the `rat-service search` command.
+- **`journal.ts`**: `JournalStore` reads owner journals without locking them. A complete turn never changes, so each read continues where the last one stopped. At most 64 Mi characters stay in memory.
 - **`demo-session.ts`**: Provides `DEMO_PRESETS` and `DemoSessionController` for `--demo` mode (deterministic synthetic streaming, tool approvals, and cancellation with no Rex or ACP dependencies).
 
 ---
@@ -304,7 +308,7 @@ sequenceDiagram
     SSE->>Ctrl: subscribe(onNotify)
     loop While stream open
         SSE->>Ctrl: sync()
-        Ctrl->>Owner: events(cursor=0) and replay() when turn ends
+        Ctrl->>Owner: events(turn_id, cursor) and replay() when turn ends
         Owner-->>Ctrl: TurnSnapshot / ReplayResult
         SSE->>SSE: canPushSnapshot() and stateSignature() changed?
         SSE->>Client: data: ChatStateDeltaSnapshot (history_from, delta history, events or null)
@@ -427,7 +431,7 @@ flowchart TD
 | Owner IPC & session controller | `packages/rat-chat/src/owner.ts`, `session-controller.ts`, `attachments.ts` |
 | Loopback HTTP/SSE bridge | `packages/rat-chat/src/server.ts`, `http.ts` |
 | Live TUI mirror | `packages/rat-chat/src/tui-mirror.ts`, `mirror-transport.ts`, `mirror-parser.ts` |
-| Multi-session `rat-service` | `packages/rat-chat/src/service-cli.ts`, `service.ts`, `service-auth.ts`, `service-presets.ts`, `service-scanner.ts`, `service-spawner.ts`, `service-sse.ts`, `host-event-log.ts`, `state-delta.ts`, `service-types.ts`, `demo-session.ts` |
+| Multi-session `rat-service` | `packages/rat-chat/src/service-cli.ts`, `service.ts`, `service-auth.ts`, `service-presets.ts`, `service-scanner.ts`, `service-spawner.ts`, `service-sse.ts`, `host-event-log.ts`, `state-delta.ts`, `service-history.ts`, `history-search.ts`, `search-cli.ts`, `journal.ts`, `service-types.ts`, `demo-session.ts` |
 | Web frontend & delta merge | `packages/rat-chat-web/src/api/client.ts`, `api/types.ts`, `api/attachments.ts`, `components/chat-state.ts`, `App.tsx` |
 | Rust ACP owner | `rust/rat-core/src/bin/rat-rex-owner.rs`, `rust/rat-core/src/wire.rs`, `wire/interaction.rs`, `wire/content.rs`, `rust/rat-core/src/lib.rs` |
 | Rex Lua plugin | `init.lua`, `rex/rat.lua`, `rex/rex-chat.lua`, `rex/rat_pane.lua`, `rex/rat_terminal_app.lua` |

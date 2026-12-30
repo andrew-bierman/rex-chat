@@ -8,7 +8,9 @@ import { HostEventLog } from "./host-event-log";
 import { jsonResponse, parseRequestUrl, readJsonBody } from "./http";
 import { OwnerClient, RICH_REQUEST_LIMIT } from "./owner";
 import { authorizeBearer, formatHostUrl, loadOrCreateServiceConfig, watchServiceToken } from "./service-auth";
+import { createHistoryRoutes } from "./service-history";
 import { discoverHostPresets, toPublicPresets } from "./service-presets";
+import { createSessionResumer } from "./service-resume";
 import { createSessionScanner, writeSessionMeta } from "./service-scanner";
 import { startOwnerProcess, type OwnerProcess, type SpawnOwnerParams } from "./service-spawner";
 import { serveHostEvents, serveSessionEvents } from "./service-sse";
@@ -59,7 +61,7 @@ export interface ChatService {
   stop(closeActiveConnections?: boolean): void;
 }
 
-function defaultSessionsDir(): string {
+export function defaultSessionsDir(): string {
   const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
   return path.join(dataHome, "rat-chat", "sessions");
 }
@@ -117,7 +119,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     }
   }
 
-  const { refreshSessions } = createSessionScanner({
+  const { refreshSessions, listSessionIds, describeSession } = createSessionScanner({
     demo,
     sessionsDir,
     controllers,
@@ -125,6 +127,8 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     getHostLocation: () => hostLocation,
     broadcastHostEvent,
   });
+
+  const history = createHistoryRoutes({ demo, sessionsDir, controllers, listSessionIds, describeSession });
 
   async function createSession(payload: Record<string, unknown>): Promise<Response> {
     if ("command" in payload || "bin" in payload) {
@@ -254,6 +258,17 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     return controllers.get(id) ?? null;
   }
 
+  const resumeSession = createSessionResumer({
+    demo,
+    sessionsDir,
+    ownerBin,
+    ownerStartTimeoutMs,
+    controllers,
+    listSessionIds,
+    resolveController,
+    getHostLocation: () => hostLocation,
+  });
+
   const server = Bun.serve({
     hostname: host,
     port: options.port ?? 0,
@@ -314,7 +329,11 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
         });
       }
 
-      const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/(state|events|send|permission|stop)$/);
+      if (pathname === "/v1/search" && req.method === "GET") {
+        return history.search(url.searchParams, req.signal);
+      }
+
+      const sessionMatch = pathname.match(/^\/v1\/sessions\/([^/]+)\/(state|events|history|resume|send|permission|stop)$/);
       if (sessionMatch) {
         let sessionId: string;
         try {
@@ -333,6 +352,13 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
           return jsonResponse(400, { error: "Malformed session id." });
         }
         const action = sessionMatch[2];
+        if (action === "history" && req.method === "GET") {
+          return history.page(sessionId, url.searchParams);
+        }
+        if (action === "resume" && req.method === "POST") {
+          const res = await resumeSession(sessionId);
+          return jsonResponse(res.status, res.body);
+        }
         const ctrl = await resolveController(sessionId);
         if (!ctrl) {
           return jsonResponse(404, { error: `Session "${sessionId}" not found.` });
