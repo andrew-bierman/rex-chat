@@ -817,7 +817,14 @@ mod.setup({
       console.log("PASS H7 R6(#69): Reload stays authenticated and replays history");
 
       // H4: Tool permission Approve & Deny
-      await textarea.fill("PERMISSION_APPROVE");
+      // #156: hold each reply to the click until the stream has moved on while the
+      // turn is still running. The page must not fall back to the older reply.
+      await page.route("**/api/permission", async (route) => {
+        const response = await route.fetch();
+        await sleep(800);
+        await route.fulfill({ response });
+      });
+      await textarea.fill("PERMISSION_APPROVE PACED");
       await textarea.press("Enter");
       const allowBtn = page.getByRole("button", { name: "Allow once" }).first();
       await allowBtn.waitFor({ state: "visible", timeout: 30000 });
@@ -828,7 +835,7 @@ mod.setup({
         { timeout: 30000 },
       );
 
-      await textarea.fill("PERMISSION_DENY");
+      await textarea.fill("PERMISSION_DENY PACED");
       await textarea.press("Enter");
       const rejectBtn = page.getByRole("button", { name: "Reject once" }).first();
       await rejectBtn.waitFor({ state: "visible", timeout: 30000 });
