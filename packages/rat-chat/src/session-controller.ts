@@ -2,6 +2,7 @@ import { toOwnerAttachments } from "./attachments";
 import { OwnerClient, OwnerError, type DiscoverResult, type ReplayTurn, type TurnSnapshot } from "./owner";
 import type { ChatStateSnapshot, OfferItem } from "./server";
 import type { HostSseEvent, SessionLocation, SessionSummary } from "./service-types";
+import { LiveTurnReader } from "./live-turn";
 
 export const PERMISSION_LABELS: Record<string, string> = {
   allow_once: "Allow once",
@@ -229,6 +230,7 @@ export class OwnerSessionController implements SessionController {
   public readonly name: string;
   public readonly cwd?: string;
   private readonly owner: OwnerClient;
+  private readonly liveTurn: LiveTurnReader;
   private readonly hostLocation: SessionLocation;
   private readonly onHostEvent?: (event: HostSseEvent) => void;
 
@@ -259,6 +261,7 @@ export class OwnerSessionController implements SessionController {
     this.name = options.name ?? options.id;
     this.cwd = options.cwd;
     this.owner = options.owner;
+    this.liveTurn = new LiveTurnReader(options.owner);
     this.hostLocation = options.hostLocation;
     this.onHostEvent = options.onHostEvent;
   }
@@ -388,8 +391,7 @@ export class OwnerSessionController implements SessionController {
           this.status = "Ready";
         }
         const previous = this.turn;
-        const eventsRes = await this.owner.events(undefined, 0);
-        const nextTurn = eventsRes.turn;
+        const nextTurn = await this.liveTurn.read();
         const beforeKey = previous ? `${previous.id}:${previous.active}:${previous.cursor}:${previous.permissions?.length ?? 0}` : "null";
         const afterKey = nextTurn ? `${nextTurn.id}:${nextTurn.active}:${nextTurn.cursor}:${nextTurn.permissions?.length ?? 0}` : "null";
         this.turn = nextTurn;

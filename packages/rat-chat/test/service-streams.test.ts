@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { HostEventLog } from "../src/host-event-log";
 import type { ChatStateSnapshot } from "../src/server";
+import type { TurnEvent } from "../src/owner";
 import { startChatService, type ChatService } from "../src/service";
 import { serveHostEvents } from "../src/service-sse";
 import type { HostSseEvent, SessionSummary } from "../src/service-types";
@@ -212,13 +213,13 @@ describe("/v1/sessions/:id/events?delta=1", () => {
     const delta = await openStream(`${route}?delta=1`, auth);
     await waitFor(() => full.named("state").length > 0 && delta.named("delta").length > 0);
 
-    let reply = "";
+    const events: TurnEvent[] = [];
     for (let i = 1; i <= 15; i += 1) {
-      reply += `word${i} `;
-      const sofar = reply;
+      events.push({ kind: "assistant_text", text: `word${i} ` });
+      const sofar = events.map((event) => event.text).join("");
       mock.setTurn({
         id: "t1", active: true, stopping: false, stop_reason: null, error: null,
-        cursor: i, dropped: false, events: [{ kind: "assistant_text", text: sofar }], permissions: [],
+        cursor: i, dropped: false, events: [...events], permissions: [],
       });
       await waitFor(() => rebuild(delta.frames)?.turn?.events[0]?.text === sofar);
       await waitFor(() => full.frames.at(-1)?.data?.includes(`word${i} `));

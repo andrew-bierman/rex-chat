@@ -148,7 +148,8 @@ Every request opens a new `AF_UNIX` connection to `<state-dir>/sock`, writes one
 
 Both the single-session ACP bridge (`server.ts`) and `rat-service` (`service.ts`) share `OwnerSessionController` to manage one owner connection:
 
-- **Coalesced polling (`sync()`)**: Uses a `syncInFlight` promise so concurrent `GET /api/state`, SSE polls, and mutation pre-checks share one round-trip. Polls `owner.events(undefined, 0)`, updates `turn` and `status` (`settledStatus`), and drains paginated `owner.replay()` once a turn completes.
+- **Coalesced polling (`sync()`)**: Uses a `syncInFlight` promise so concurrent `GET /api/state`, SSE polls, and mutation pre-checks share one round-trip. Reads the live turn through `LiveTurnReader`, updates `turn` and `status` (`settledStatus`), and drains paginated `owner.replay()` once a turn completes.
+- **Incremental live turn (`live-turn.ts`)**: `LiveTurnReader` holds the latest turn and asks only for what was added (`events` with `turn_id` and `cursor`), so a poll costs the same however long the reply is, and a finished turn is not sent again. Each event moves the cursor by one, so a reply whose event count does not match its cursor is not trusted. That, `dropped`, a refused turn ID, or more than `MAX_ADDED_EVENTS` (256) added events leads to a full read at cursor zero. So does a turn that last moved by more than the 128 events the owner queues, since the owner would send all of it anyway.
 - **Early history during an active turn**: If a client attaches while a long turn is already running, `sync()` runs one best-effort `loadHistory({ timeoutMs: EARLY_HISTORY_TIMEOUT_MS })` (1,000 ms) per turn ID so prior conversation turns display immediately without blocking live updates.
 - **Optimistic concurrency (`revision`)**: Every mutation (`send`, `permission`, `stop`) increments `revision`. On the loopback bridge (`requireRevision: true`), stale or missing `revision` returns `409 Conflict`; on `/v1/sessions/:id/send`, `revision` is optional unless supplied (still required for `permission` and `stop`).
 - **Pre-send vs. uncertain failures**: Prompt text is validated locally (`MAX_PROMPT_BYTES = 64 KiB`, no NUL, `isWellFormed()`, max 8 attachments) before marking `pending`. If `owner.submit()` fails with an error in `PRE_SEND_ERRORS` or `undeliveredReason()` (`limit` or socket `gone`), `submission` is marked `"rejected"` and the composer remains usable. Any other transport/protocol failure marks `submission = "uncertain"` and sets `blocked = true` so a user cannot accidentally double-send an ambiguous prompt.
@@ -307,7 +308,7 @@ sequenceDiagram
     SSE->>Ctrl: subscribe(onNotify)
     loop While stream open
         SSE->>Ctrl: sync()
-        Ctrl->>Owner: events(cursor=0) and replay() when turn ends
+        Ctrl->>Owner: events(turn_id, cursor) and replay() when turn ends
         Owner-->>Ctrl: TurnSnapshot / ReplayResult
         SSE->>SSE: canPushSnapshot() and stateSignature() changed?
         SSE->>Client: data: ChatStateDeltaSnapshot (history_from, delta history, events or null)
