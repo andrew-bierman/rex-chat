@@ -205,6 +205,44 @@ describe("LiveTurnReader", () => {
     owner.push(text("b"));
     expect((await reader.read())?.events).toEqual([text("ab")]);
   });
+
+  test("idle polls reuse the held snapshot identity without reallocating", async () => {
+    const owner = new FakeOwner();
+    const reader = new LiveTurnReader(owner);
+    owner.begin("t1");
+    owner.push(text("steady"));
+    const first = await reader.read();
+    const second = await reader.read();
+    const third = await reader.read();
+    expect(second).toBe(first);
+    expect(third).toBe(first);
+
+    owner.change({ active: false, stop_reason: "end_turn" });
+    const ended1 = await reader.read();
+    expect(ended1).not.toBe(first);
+    const ended2 = await reader.read();
+    expect(ended2).toBe(ended1);
+  });
+
+  test("incremental boundary folding matches full joinReplyText across mixed tool and text runs", async () => {
+    const owner = new FakeOwner();
+    const reader = new LiveTurnReader(owner);
+    owner.begin("t1");
+    const rawAll: TurnEvent[] = [];
+    const batches: TurnEvent[][] = [
+      [text("hello ")],
+      [text("world"), text("!")],
+      [tool("c1", "running"), text(" after-tool")],
+      [text(" more"), { kind: "assistant_text", text: "tagged", meta: "1" } as unknown as TurnEvent, text(" tail")],
+      [text(" end")],
+    ];
+    for (const batch of batches) {
+      owner.push(...batch);
+      rawAll.push(...batch);
+      const snap = await reader.read();
+      expect(snap?.events).toEqual(joinReplyText(rawAll));
+    }
+  });
 });
 
 test("the session controller polls a finished turn without fetching its reply again", async () => {
