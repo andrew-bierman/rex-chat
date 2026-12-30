@@ -120,7 +120,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     }
   }
 
-  const { refreshSessions, listSessionIds, describeSession } = createSessionScanner({
+  const { refreshSessions, findController, listSessionIds, describeSession } = createSessionScanner({
     demo,
     sessionsDir,
     controllers,
@@ -254,13 +254,6 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     return jsonResponse(201, body);
   }
 
-  async function resolveController(id: string): Promise<SessionController | null> {
-    const existing = controllers.get(id);
-    if (existing) return existing;
-    await refreshSessions();
-    return controllers.get(id) ?? null;
-  }
-
   const resumeSession = createSessionResumer({
     demo,
     sessionsDir,
@@ -268,7 +261,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
     ownerStartTimeoutMs,
     controllers,
     listSessionIds,
-    resolveController,
+    resolveController: findController,
     getHostLocation: () => hostLocation,
   });
 
@@ -362,7 +355,7 @@ export async function startChatService(options: ChatServiceOptions = {}): Promis
           const res = await resumeSession(sessionId);
           return jsonResponse(res.status, res.body);
         }
-        const ctrl = await resolveController(sessionId);
+        const ctrl = await findController(sessionId);
         if (!ctrl) {
           return jsonResponse(404, { error: `Session "${sessionId}" not found.` });
         }

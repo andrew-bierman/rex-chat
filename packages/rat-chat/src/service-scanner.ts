@@ -7,6 +7,13 @@ import { OwnerSessionController, type SessionController } from "./session-contro
 /** How long one unresponsive owner may hold up a session list. */
 export const OWNER_PROBE_TIMEOUT_MS = 1_500;
 
+/**
+ * How long a new owner has to answer. It opens its socket before its agent
+ * starts and answers only afterwards, so one waiting connection learns the
+ * moment the session is ready.
+ */
+export const OWNER_READY_TIMEOUT_MS = 30_000;
+
 export interface SessionMeta {
   name?: string;
   cwd?: string;
@@ -101,6 +108,10 @@ export function createSessionScanner(deps: SessionScannerDeps) {
   // miss the controller map, each build a controller for the same session, and
   // the second overwrites the first while clients are still bound to it.
   let refreshInFlight: Promise<SessionSummary[]> | null = null;
+  /** At most one probe per session. It may outlast the scan that started it. */
+  const probes = new Map<string, Promise<void>>();
+  /** Sessions whose last probe took too long. Lists show what is known instead of waiting again. */
+  const slow = new Set<string>();
 
   function readSessionMetaCached(id: string, stateDir: string): SessionMeta {
     const metaPath = path.join(stateDir, "meta.json");
@@ -143,23 +154,7 @@ export function createSessionScanner(deps: SessionScannerDeps) {
     };
   }
 
-  async function scanSession(id: string): Promise<void> {
-    // createSession registers its own controller once the owner is up.
-    if (creating.has(id)) return;
-    const stateDir = path.join(sessionsDir, id);
-    const existing = controllers.get(id);
-    if (existing) {
-      // Nothing else polls a session that no client is streaming. An owner
-      // that hangs must not hold up the whole list.
-      await settleWithin(existing.sync(), OWNER_PROBE_TIMEOUT_MS);
-      return;
-    }
-    if (!fs.existsSync(path.join(stateDir, "sock"))) {
-      if (fs.existsSync(path.join(stateDir, "meta.json"))) {
-        inactiveSummaries.set(id, offlineSummary(id, stateDir));
-      }
-      return;
-    }
+  async function connect(id: string, stateDir: string): Promise<void> {
     const meta = readSessionMetaCached(id, stateDir);
     const ctrl = new OwnerSessionController({
       id,
@@ -169,14 +164,58 @@ export function createSessionScanner(deps: SessionScannerDeps) {
       hostLocation: getHostLocation(),
       onHostEvent: broadcastHostEvent,
     });
-    try {
-      await ctrl.init({ timeoutMs: OWNER_PROBE_TIMEOUT_MS });
-      controllers.set(id, ctrl);
-      inactiveSummaries.delete(id);
-    } catch {
-      // The socket exists but its owner is not reachable.
-      inactiveSummaries.set(id, offlineSummary(id, stateDir));
+    await ctrl.init({ timeoutMs: OWNER_READY_TIMEOUT_MS });
+    controllers.set(id, ctrl);
+    inactiveSummaries.delete(id);
+  }
+
+  /** Asks the owner for its state, joining a probe that is still waiting for it. */
+  function probe(id: string, stateDir: string): Promise<void> {
+    const running = probes.get(id);
+    if (running) return running;
+    const started = performance.now();
+    const probing = (controllers.get(id)?.sync() ?? connect(id, stateDir))
+      .catch(() => {
+        // The socket exists but its owner is not reachable.
+      })
+      .finally(() => {
+        probes.delete(id);
+        if (performance.now() - started < OWNER_PROBE_TIMEOUT_MS) slow.delete(id);
+        else slow.add(id);
+      });
+    probes.set(id, probing);
+    return probing;
+  }
+
+  /** `wait` is for a caller that needs this very session, even if its owner was slow before. */
+  async function scanSession(id: string, wait = false): Promise<void> {
+    // createSession registers its own controller once the owner is up.
+    if (creating.has(id)) return;
+    const stateDir = path.join(sessionsDir, id);
+    if (!controllers.has(id) && !fs.existsSync(path.join(stateDir, "sock"))) {
+      slow.delete(id);
+      if (fs.existsSync(path.join(stateDir, "meta.json"))) {
+        inactiveSummaries.set(id, offlineSummary(id, stateDir));
+      }
+      return;
     }
+    // Nothing else polls a session that no client is streaming, so a slow one
+    // is still probed, but only its first probe may hold up the list.
+    const probing = probe(id, stateDir);
+    if (wait || !slow.has(id)) {
+      let answered = false;
+      await settleWithin(probing.then(() => (answered = true)), OWNER_PROBE_TIMEOUT_MS);
+      if (!answered) slow.add(id);
+    }
+    if (!controllers.has(id)) inactiveSummaries.set(id, offlineSummary(id, stateDir));
+  }
+
+  /** The controller for one session, connecting to its owner if need be. Other sessions are not asked. */
+  async function findController(id: string): Promise<SessionController | null> {
+    if (!demo && !controllers.has(id) && listStateDirs(sessionsDir)?.includes(id)) {
+      await scanSession(id, true);
+    }
+    return controllers.get(id) ?? null;
   }
 
   async function scanSessions(): Promise<SessionSummary[]> {
@@ -190,6 +229,9 @@ export function createSessionScanner(deps: SessionScannerDeps) {
         }
         for (const id of metaCache.keys()) {
           if (!present.has(id)) metaCache.delete(id);
+        }
+        for (const id of slow) {
+          if (!present.has(id)) slow.delete(id);
         }
         for (const [id, ctrl] of controllers) {
           if (!present.has(id)) {
@@ -229,5 +271,5 @@ export function createSessionScanner(deps: SessionScannerDeps) {
     return controllers.get(id)?.summary(getHostLocation()) ?? offlineSummary(id, path.join(sessionsDir, id));
   }
 
-  return { refreshSessions, listSessionIds: () => listStateDirs(sessionsDir), describeSession };
+  return { refreshSessions, findController, listSessionIds: () => listStateDirs(sessionsDir), describeSession };
 }
