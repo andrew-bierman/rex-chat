@@ -187,6 +187,21 @@ Returns completed turns, whether or not the session's owner is running. Without 
 { "from": 20, "total": 70, "turns": [{ "prompt": "...", "reply": "..." }] }
 ```
 
+### `POST /v1/sessions/:id/resume`
+
+Brings back a session whose owner has exited, for example after a crash or a reboot. The service restarts the agent that was saved with the session and restores the same agent session. It takes no body, so a client cannot choose what runs. Any chat on the host can be resumed, including one found with `/v1/search`.
+
+The response waits until the agent is ready, up to 30 seconds. If the owner is already running, nothing is started. Requests made at the same time share one start.
+
+| Response | Meaning |
+| --- | --- |
+| `200` | `{ "session": SessionSummary, "state": ChatStateSnapshot }`. Open streams recover by themselves. |
+| `404` | There is no such session. |
+| `409` | The session was never saved, so there is nothing to resume. |
+| `503` | The owner did not start, or it is running but does not answer. `error` gives the reason, and the session is kept. |
+
+The owner refuses to resume a session whose last prompt has no recorded outcome ("Previous prompt outcome is unknown"), and one that belongs to another Rex session ("Rex origin differs from the saved binding"). Its history stays readable.
+
 ---
 
 ## 4. Per-Session State, Streaming & Controls
@@ -243,7 +258,7 @@ A turn has no overall time limit. It ends as unconfirmed only when the agent sen
 
 `turn.events` always holds the whole reply so far. The owner queues the last 128 events; older reply text arrives as one `assistant_text` event and older tool calls as one `tool_call` each. `dropped` is `true` when older thoughts or other rich content could not be kept. `history` lists the earlier turns even while a turn is running.
 
-If the session's owner process exits, open streams receive a final state with the turn inactive and a `status` starting with "Owner disconnected". The stream stays open and recovers when the owner is resumed.
+If the session's owner process exits, open streams receive a final state with the turn inactive and a `status` starting with "Owner disconnected". The stream stays open and recovers when the owner is resumed, which `POST /v1/sessions/:id/resume` does.
 
 Each item in `attachments` (at most 8) is one of:
 

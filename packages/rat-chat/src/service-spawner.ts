@@ -23,7 +23,7 @@ export interface StartOwnerOptions {
   spawnOwner?: (params: SpawnOwnerParams) => Promise<void>;
 }
 
-/** Starts the owner and resolves once it answers, which is after its agent has a session. */
+/** Starts the owner of a new session. */
 export async function startOwnerProcess(
   params: SpawnOwnerParams,
   owner: OwnerClient,
@@ -34,17 +34,60 @@ export async function startOwnerProcess(
     return { kill: () => {} };
   }
   fs.mkdirSync(params.stateDir, { recursive: true, mode: 0o700 });
-  const stderrPath = path.join(params.stateDir, "owner.stderr.log");
+  return launchOwner(params.stateDir, ["create", ...params.preset.command], owner, {
+    ownerBin: options.ownerBin,
+    ownerStartTimeoutMs: options.ownerStartTimeoutMs,
+    cwd: params.cwd,
+  });
+}
+
+export interface ResumeOwnerOptions {
+  ownerBin: string;
+  ownerStartTimeoutMs: number;
+  /** The Rex block the session belongs to. The owner refuses a journal saved for another one. */
+  originBlock?: string | null;
+}
+
+/** Starts an owner for a saved session, which restarts the agent recorded in its launch.json. */
+export function resumeOwnerProcess(
+  stateDir: string,
+  owner: OwnerClient,
+  options: ResumeOwnerOptions,
+): Promise<OwnerProcess> {
+  const { ownerBin, ownerStartTimeoutMs, originBlock } = options;
+  return launchOwner(stateDir, ["resume"], owner, {
+    ownerBin,
+    ownerStartTimeoutMs,
+    env: originBlock ? { RAT_ORIGIN_BLOCK: originBlock } : {},
+  });
+}
+
+interface LaunchOptions {
+  ownerBin: string;
+  ownerStartTimeoutMs: number;
+  cwd?: string;
+  env?: Record<string, string>;
+}
+
+/** Runs the owner and resolves once it answers, which is after its agent has a session. */
+async function launchOwner(
+  stateDir: string,
+  args: string[],
+  owner: OwnerClient,
+  options: LaunchOptions,
+): Promise<OwnerProcess> {
+  const stderrPath = path.join(stateDir, "owner.stderr.log");
   const stderrFd = fs.openSync(stderrPath, "w", 0o600);
   let child: ChildProcess;
   try {
-    child = spawn(options.ownerBin, [params.stateDir, "create", ...params.preset.command], {
-      cwd: params.cwd ?? os.homedir(),
+    child = spawn(options.ownerBin, [stateDir, ...args], {
+      cwd: options.cwd ?? os.homedir(),
       detached: true,
       stdio: ["ignore", "ignore", stderrFd],
       env: {
         ...process.env,
         PATH: buildAugmentedPath(),
+        ...options.env,
       },
     });
   } finally {
