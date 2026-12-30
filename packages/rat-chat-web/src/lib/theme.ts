@@ -145,6 +145,62 @@ export const THEME_PRESETS: Record<ThemePresetName, ThemeTokens | null> = {
   },
 };
 
+const MAX_ENCODED_THEME_LENGTH = 4096;
+
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const FUNC_COLOR_RE =
+  /^(?:rgba?|hsla?|oklch|oklab|lab|lch|hwb|color)\(\s*[0-9a-z.%+\-/, \t]+\s*\)$/i;
+const UNSAFE_CSS_CHARS_RE = /[;{}<>'"\\]|\/\*|\*\/|url\(|expression\(|var\(/i;
+
+const THEME_TOKEN_STRING_KEYS = [
+  "bg",
+  "surface",
+  "surfaceHover",
+  "border",
+  "text",
+  "textMuted",
+  "accent",
+  "success",
+  "danger",
+  "warn",
+] as const;
+
+const APPLIED_CSS_PROPERTIES = [
+  "--bg",
+  "--surface",
+  "--surface-hover",
+  "--border",
+  "--text",
+  "--text-muted",
+  "--accent",
+  "--accent-foreground",
+  "--success",
+  "--danger",
+  "--warn",
+  "--background",
+  "--foreground",
+  "--card",
+  "--card-foreground",
+  "--popover",
+  "--popover-foreground",
+  "--secondary",
+  "--secondary-foreground",
+  "--muted",
+  "--muted-foreground",
+  "--input",
+  "--ring",
+  "--primary",
+  "--primary-foreground",
+  "--destructive",
+  "--destructive-foreground",
+  "--glass-tint",
+  "--glass-label",
+  "--glass-label-secondary",
+  "--glass-border-color",
+  "--aurora-base",
+  "color-scheme",
+] as const;
+
 function decodeBase64Url(input: string): string {
   const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
   const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
@@ -156,30 +212,111 @@ function decodeBase64Url(input: string): string {
   return Buffer.from(padded, "base64").toString("utf8");
 }
 
-function isValidThemeTokens(value: unknown): value is ThemeTokens {
-  if (!value || typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
-  const stringKeys = [
-    "bg",
-    "surface",
-    "surfaceHover",
-    "border",
-    "text",
-    "textMuted",
-    "accent",
-    "success",
-    "danger",
-    "warn",
-  ] as const;
-  return (
-    stringKeys.every((key) => typeof record[key] === "string" && record[key].length > 0) &&
-    typeof record.isDark === "boolean"
+export function isValidCssColor(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (UNSAFE_CSS_CHARS_RE.test(trimmed)) return false;
+  return HEX_COLOR_RE.test(trimmed) || FUNC_COLOR_RE.test(trimmed);
+}
+
+export function parseCssRgb(color: string): [number, number, number] | null {
+  const trimmed = color.trim();
+  if (HEX_COLOR_RE.test(trimmed)) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      return [
+        Number.parseInt(hex[0] + hex[0], 16),
+        Number.parseInt(hex[1] + hex[1], 16),
+        Number.parseInt(hex[2] + hex[2], 16),
+      ];
+    }
+    return [
+      Number.parseInt(hex.slice(0, 2), 16),
+      Number.parseInt(hex.slice(2, 4), 16),
+      Number.parseInt(hex.slice(4, 6), 16),
+    ];
+  }
+
+  const rgbMatch = trimmed.match(
+    /^rgba?\(\s*(\d{1,3}(?:\.\d+)?)\s*[,\s]\s*(\d{1,3}(?:\.\d+)?)\s*[,\s]\s*(\d{1,3}(?:\.\d+)?)(?:\s*[,/]\s*[0-9.%]+)?\s*\)$/i,
   );
+  if (!rgbMatch) return null;
+  const channels = [
+    Number.parseFloat(rgbMatch[1]),
+    Number.parseFloat(rgbMatch[2]),
+    Number.parseFloat(rgbMatch[3]),
+  ] as [number, number, number];
+  if (channels.some((c) => Number.isNaN(c) || c < 0 || c > 255)) {
+    return null;
+  }
+  return channels;
+}
+
+export function relativeLuminance(rgb: readonly [number, number, number]): number {
+  const [r, g, b] = rgb.map((channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+export function contrastRatio(foreground: string, background: string): number | null {
+  const fg = parseCssRgb(foreground);
+  const bg = parseCssRgb(background);
+  if (!fg || !bg) return null;
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Picks `#ffffff` or `#000000` for maximum WCAG 2.1 contrast against `background`.
+ * For any parseable sRGB color this guarantees >= 4.58:1 contrast (WCAG AA).
+ */
+export function pickAccessibleForeground(
+  background: string,
+  fallback = "#ffffff",
+): string {
+  const whiteContrast = contrastRatio("#ffffff", background);
+  const blackContrast = contrastRatio("#000000", background);
+  if (whiteContrast === null || blackContrast === null) {
+    return fallback;
+  }
+  return whiteContrast >= blackContrast ? "#ffffff" : "#000000";
+}
+
+function isValidThemeTokens(value: unknown): value is ThemeTokens {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    THEME_TOKEN_STRING_KEYS.every(
+      (key) => typeof record[key] === "string" && isValidCssColor(record[key]),
+    ) && typeof record.isDark === "boolean"
+  );
+}
+
+function sanitizeThemeTokens(value: ThemeTokens): ThemeTokens {
+  return {
+    bg: value.bg.trim(),
+    surface: value.surface.trim(),
+    surfaceHover: value.surfaceHover.trim(),
+    border: value.border.trim(),
+    text: value.text.trim(),
+    textMuted: value.textMuted.trim(),
+    accent: value.accent.trim(),
+    success: value.success.trim(),
+    danger: value.danger.trim(),
+    warn: value.warn.trim(),
+    isDark: value.isDark,
+  };
 }
 
 export function parseThemeParams(search: string): ThemeTokens | null {
   const params = new URLSearchParams(search);
-  const presetParam = (params.get("themePreset") ?? params.get("theme"))?.trim();
+  const rawPreset = params.get("themePreset")?.trim() || params.get("theme")?.trim();
+  const presetParam = rawPreset?.toLowerCase();
   if (presetParam && Object.prototype.hasOwnProperty.call(THEME_PRESETS, presetParam)) {
     const presetTheme = THEME_PRESETS[presetParam as ThemePresetName];
     if (presetTheme) {
@@ -187,11 +324,11 @@ export function parseThemeParams(search: string): ThemeTokens | null {
     }
   }
 
-  const encoded = params.get("terminalTheme");
-  if (!encoded) return null;
+  const encoded = params.get("terminalTheme")?.trim();
+  if (!encoded || encoded.length > MAX_ENCODED_THEME_LENGTH) return null;
   try {
     const parsed: unknown = JSON.parse(decodeBase64Url(encoded));
-    return isValidThemeTokens(parsed) ? parsed : null;
+    return isValidThemeTokens(parsed) ? sanitizeThemeTokens(parsed) : null;
   } catch {
     return null;
   }
@@ -203,7 +340,10 @@ export function applyTheme(
 ): boolean {
   if (!theme || !root) return false;
 
-  const vars: Record<string, string> = {
+  const accentForeground = pickAccessibleForeground(theme.accent);
+  const destructiveForeground = pickAccessibleForeground(theme.danger);
+
+  const vars: Record<(typeof APPLIED_CSS_PROPERTIES)[number], string> = {
     "--bg": theme.bg,
     "--surface": theme.surface,
     "--surface-hover": theme.surfaceHover,
@@ -211,6 +351,7 @@ export function applyTheme(
     "--text": theme.text,
     "--text-muted": theme.textMuted,
     "--accent": theme.accent,
+    "--accent-foreground": accentForeground,
     "--success": theme.success,
     "--danger": theme.danger,
     "--warn": theme.warn,
@@ -225,13 +366,17 @@ export function applyTheme(
     "--muted": theme.surfaceHover,
     "--muted-foreground": theme.textMuted,
     "--input": theme.border,
+    "--ring": theme.accent,
     "--primary": theme.accent,
+    "--primary-foreground": accentForeground,
     "--destructive": theme.danger,
+    "--destructive-foreground": destructiveForeground,
     "--glass-tint": theme.surface,
     "--glass-label": theme.text,
     "--glass-label-secondary": theme.textMuted,
     "--glass-border-color": theme.border,
     "--aurora-base": theme.bg,
+    "color-scheme": theme.isDark ? "dark" : "light",
   };
 
   for (const [key, value] of Object.entries(vars)) {
@@ -239,5 +384,18 @@ export function applyTheme(
   }
   root.classList.toggle("dark", theme.isDark);
   root.dataset.rexThemeActive = "1";
+  return true;
+}
+
+export function clearTheme(
+  root: HTMLElement | null = typeof document !== "undefined" ? document.documentElement : null,
+): boolean {
+  if (!root) return false;
+  if (typeof root.style.removeProperty === "function") {
+    for (const prop of APPLIED_CSS_PROPERTIES) {
+      root.style.removeProperty(prop);
+    }
+  }
+  delete root.dataset.rexThemeActive;
   return true;
 }
