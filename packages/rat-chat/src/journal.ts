@@ -5,6 +5,8 @@ import path from "node:path";
 const FORMAT = "rat-proof-1";
 /** Format, host, Rex session, pane and ACP session come before the turns. */
 const HEADER_FIELDS = 5;
+/** Far more than the header needs. */
+const HEADER_READ_BYTES = 8 * 1024;
 const READ_CHUNK_BYTES = 4 * 1024 * 1024;
 /** How much text stays in memory between reads. Anything past it is read again when needed. */
 export const JOURNAL_CACHE_CHARS = 64 * 1024 * 1024;
@@ -130,6 +132,28 @@ export class JournalStore {
     }
     this.remember(id, entry);
     return { turns: entry.turns, updatedAtMs: stat.mtimeMs };
+  }
+}
+
+/** The Rex block a session was created in, or null when its journal does not say. */
+export function readJournalPane(stateDir: string): string | null {
+  try {
+    const file = path.join(stateDir, "journal");
+    // Opening a FIFO or device could block, so look before opening.
+    if (!fs.statSync(file).isFile()) return null;
+    const fd = fs.openSync(file, "r");
+    try {
+      const start = Buffer.alloc(HEADER_READ_BYTES);
+      const read = fs.readSync(fd, start, 0, start.length, 0);
+      const fields = start.toString("utf8", 0, read).split("\0");
+      // The last piece has no terminator yet, so it is not a whole field.
+      const pane = fields.length > HEADER_FIELDS && fields[0] === FORMAT ? fields[3] : "";
+      return pane.startsWith("block:") ? pane : null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
   }
 }
 
