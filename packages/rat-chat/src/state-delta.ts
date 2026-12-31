@@ -32,13 +32,24 @@ function isPlainText(event: TurnEvent): event is TurnEvent & { text: string } {
 
 const serializedEventCache = new WeakMap<TurnEvent, string>();
 
-function serializedEvent(event: TurnEvent): string {
+/** The form in which `event` was last sent. The previous side of a diff must
+ *  compare against that, not the object's current value: a caller may reuse
+ *  and mutate an event object between frames, and the client still holds the
+ *  form it was sent. */
+function sentSerializedEvent(event: TurnEvent): string {
   let cached = serializedEventCache.get(event);
   if (cached === undefined) {
     cached = JSON.stringify(event);
     serializedEventCache.set(event, cached);
   }
   return cached;
+}
+
+/** The event's current form, recorded as the form sent for the next diff. */
+function currentSerializedEvent(event: TurnEvent): string {
+  const serialized = JSON.stringify(event);
+  serializedEventCache.set(event, serialized);
+  return serialized;
 }
 
 /**
@@ -66,13 +77,15 @@ export function joinReplyText(events: TurnEvent[]): TurnEvent[] {
 }
 
 function sameEvent(a: TurnEvent, b: TurnEvent): boolean {
-  if (a === b) return true;
+  // Same reference, possibly mutated since it was sent: only the sent form
+  // against the current form tells whether the client needs the change.
+  if (a === b) return sentSerializedEvent(a) === currentSerializedEvent(b);
   if (a.kind !== b.kind || a.text !== b.text) return false;
   if (isPlainText(a) && isPlainText(b)) return true;
   if (a.tool_call_id !== b.tool_call_id || a.title !== b.title || a.status !== b.status) {
     return false;
   }
-  return serializedEvent(a) === serializedEvent(b);
+  return sentSerializedEvent(a) === currentSerializedEvent(b);
 }
 
 function diffEvents(
@@ -160,6 +173,9 @@ export function createStateDeltaEncoder(
       const events = joinReplyText(turn.events ?? []);
       const previous = turn.id === sentTurnId ? sentEvents : [];
       turnDelta = { ...turn, ...diffEvents(previous, events) };
+      // Record every sent event's form, including ones past the first diff,
+      // so the next diff compares against what was sent, not a mutated object.
+      for (const event of events) currentSerializedEvent(event);
       sentEvents = events;
     } else {
       sentEvents = [];

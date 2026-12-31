@@ -143,6 +143,21 @@ describe("state deltas", () => {
     expect(again.turn?.events).toEqual([]);
   });
 
+  test("an event mutated in place after being sent resends, and an unmutated reuse does not", () => {
+    const encode = createStateDeltaEncoder();
+    const event: TurnEvent = { kind: "tool_call_update", tool_call_id: "x", title: "Run x", status: "pending", raw: "one" };
+    encode(makeState({ turn: makeTurn({ events: [event] }) }));
+    // The same object, mutated in place: the client still holds "one".
+    event.raw = "two";
+    const { delta } = encode(makeState({ turn: makeTurn({ events: [event] }) }));
+    expect(delta.turn?.events_from).toBe(0);
+    expect(delta.turn?.events).toEqual([{ ...event, raw: "two" }]);
+    // Reusing the same object without mutating it is unchanged.
+    const { delta: again } = encode(makeState({ turn: makeTurn({ events: [event] }) }));
+    expect(again.turn?.events_from).toBe(1);
+    expect(again.turn?.events).toEqual([]);
+  });
+
   test("a new turn never builds on the events of the one before", () => {
     const encode = createStateDeltaEncoder();
     encode(makeState({ turn: makeTurn({ id: "t1", events: [text("same")] }) }));
