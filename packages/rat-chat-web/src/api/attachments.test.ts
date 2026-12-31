@@ -3,6 +3,7 @@ import {
   canAddAttachment,
   estimatePayloadBytes,
   imageDimensions,
+  imageDimensionsFromBytes,
   MAX_ATTACHMENTS,
   MAX_IMAGE_DIMENSION,
   MAX_IMAGE_FILE_BYTES,
@@ -138,10 +139,20 @@ describe("attachment limits and image validation", () => {
     expect(exact.sizeBytes).toBe(MAX_TEXT_FILE_BYTES);
   });
 
-  it("rejects image attachments with wrong MIME, oversized files, malformed data, or dimensions above 4096px", async () => {
+  it("sniffs PNG/JPEG magic bytes when the MIME type is empty (drops)", async () => {
+    const png = await readImageAttachment(fileFromBytes(pngHeader(32, 16), "photo.png", ""));
+    expect(png.payload).toMatchObject({ type: "image", mimeType: "image/png" });
+    const jpeg = await readImageAttachment(fileFromBytes(jpegSof(0xc0, 32, 16), "photo.jpg", ""));
+    expect(jpeg.payload).toMatchObject({ type: "image", mimeType: "image/jpeg" });
     await expect(
-      readImageAttachment(fileFromBytes(pngHeader(32, 16), "image.png", "image/gif")),
+      readImageAttachment(fileFromBytes(new Uint8Array([1, 2, 3]), "photo.png", "")),
     ).rejects.toThrow("PNG or JPEG");
+  });
+
+  it("rejects image attachments with wrong MIME, oversized files, malformed data, or dimensions above 4096px", async () => {
+    // A mismatched declared type is resolved by magic bytes, not rejected.
+    const sniffed = await readImageAttachment(fileFromBytes(pngHeader(32, 16), "image.png", "image/gif"));
+    expect(sniffed.payload).toMatchObject({ type: "image", mimeType: "image/png" });
 
     const oversized = new Uint8Array(MAX_IMAGE_FILE_BYTES + 1);
     await expect(
@@ -163,5 +174,26 @@ describe("attachment limits and image validation", () => {
         fileFromBytes(pngHeader(16, MAX_IMAGE_DIMENSION + 1), "tall.png", "image/png"),
       ),
     ).rejects.toThrow("4,096 pixels");
+  });
+
+  it("parses PNG and JPEG dimensions directly from raw bytes and handles multi-byte UTF-8 sizes", async () => {
+    expect(imageDimensionsFromBytes(pngHeader(128, 64), "image/png")).toEqual([128, 64]);
+    expect(imageDimensionsFromBytes(jpegSof(0xc0, 800, 600), "image/jpeg")).toEqual([800, 600]);
+    expect(imageDimensionsFromBytes(jpegSof(0xc2, 1024, 768), "image/jpeg")).toEqual([1024, 768]);
+    expect(imageDimensionsFromBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xc0]), "image/jpeg")).toBeNull();
+    expect(imageDimensionsFromBytes(new Uint8Array(MAX_IMAGE_FILE_BYTES + 1), "image/png")).toBeNull();
+
+    // Multi-byte UTF-8 strings fall back from ASCII fast path cleanly.
+    expect(estimatePayloadBytes({ type: "reference", path: "café/résumé.ts" })).toBe(17);
+    expect(estimatePayloadBytes({ type: "text", name: "a.txt", text: "🚀 hi" })).toBe(7);
+
+    const png = pngHeader(32, 16);
+    const attached = await readImageAttachment(fileFromBytes(png, "shot.png", "image/png"));
+    expect(attached.sizeBytes).toBe(png.byteLength);
+    expect(attached.payload).toEqual({
+      type: "image",
+      mimeType: "image/png",
+      data: base64(png),
+    });
   });
 });

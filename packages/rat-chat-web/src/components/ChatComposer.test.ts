@@ -165,6 +165,14 @@ describe("ChatComposer ARIA & keyboard markup", () => {
     expect(html).toContain(`aria-describedby="${hintId} ${statusId}"`);
   });
 
+  test("renders draft size hint accessibly and allows multiple file inputs", () => {
+    const html = renderComposer({ text: "a".repeat(200) });
+    expect(html).toContain("~50 tok · 200 chars");
+    // Screen-reader accessible on narrow viewports, visible from sm up.
+    expect(html).toContain("sr-only sm:not-sr-only");
+    expect(html).toContain("multiple");
+  });
+
   test("marks form and textarea busy and locks controls while writing or awaitingSend", () => {
     const html = renderComposer({
       text: "Running...",

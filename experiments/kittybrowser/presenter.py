@@ -11,6 +11,7 @@ import shlex
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,16 @@ def owner_paths(state):
     return [entry.st_dev, entry.st_ino, endpoint.st_dev, endpoint.st_ino, endpoint.st_ctime_ns]
 
 
+def peer_pid(stream):
+    """PID of the process on the other end of a connected Unix socket."""
+    if sys.platform == "linux":
+        # struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+        ucred = stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack("3i", ucred)[0]
+    # macOS sys/un.h: SOL_LOCAL = 0, LOCAL_PEERPID = 2.
+    return stream.getsockopt(0, 2)
+
+
 @contextmanager
 def owner_connection(state, expected=None):
     paths = owner_paths(state)
@@ -105,8 +116,7 @@ def owner_connection(state, expected=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(4)
         stream.connect(str(Path(state) / "sock"))
-        # macOS sys/un.h: SOL_LOCAL = 0, LOCAL_PEERPID = 2.
-        peer = stream.getsockopt(0, 2)
+        peer = peer_pid(stream)
         current = {"paths": paths, "peer": peer}
         if peer <= 0 or paths != owner_paths(state) or (expected is not None and current != expected):
             raise ValueError("Connected owner changed. Reopen the view.")

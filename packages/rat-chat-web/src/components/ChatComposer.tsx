@@ -21,12 +21,15 @@ import {
   FileTextIcon,
   ImageIcon,
   Link2Icon,
+  PaperclipIcon,
   PlusIcon,
   SquareIcon,
   XIcon,
 } from "lucide-react";
 import {
   type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
@@ -36,6 +39,12 @@ import {
   useState,
 } from "react";
 import { canSendPrompt, canStopTurn, isTrustedClick } from "./chat-state";
+import {
+  extractPastedImageFiles,
+  formatDraftSizeHint,
+  hasClipboardTextItem,
+  stageFilesBatch,
+} from "./composer-attachments";
 import { canStepHistoryFromTextarea } from "./prompt-history";
 
 export interface ChatComposerProps {
@@ -91,6 +100,14 @@ export function ChatComposer({
   const [referenceInput, setReferenceInput] = useState("");
   const [showRefInput, setShowRefInput] = useState(defaultShowRefInput);
   const [readingAttachments, setReadingAttachments] = useState(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  const dragDepthRef = useRef(0);
+  const batchQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const attachmentsRef = useRef(attachments);
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
 
   const composerId = useId();
   const refPanelId = `${composerId}-ref-panel`;
@@ -186,27 +203,100 @@ export function ChatComposer({
     }
   };
 
+  // Serialize batches so overlapping paste/drop batches validate caps
+  // against the live attachment list, not a stale render snapshot.
+  const enqueueStageFiles = (files: File[], forcedKind?: "text" | "image") => {
+    if (files.length === 0) return;
+    const run = batchQueueRef.current.then(async () => {
+      setReadingAttachments((n) => n + 1);
+      try {
+        await stageFilesBatch(
+          files,
+          {
+            caps,
+            existing: attachmentsRef.current,
+            readTextAttachment,
+            readImageAttachment,
+            onAdd: (item) => {
+              attachmentsRef.current = [...attachmentsRef.current, item];
+              onAddAttachment(item);
+            },
+            onNotice,
+          },
+          forcedKind,
+        );
+      } finally {
+        setReadingAttachments((n) => Math.max(0, n - 1));
+      }
+    });
+    batchQueueRef.current = run.catch(() => {});
+    void run;
+  };
+
   const handleFileChange = async (
     event: ChangeEvent<HTMLInputElement>,
     kind: "text" | "image",
   ) => {
     const input = event.target;
-    const file = input.files?.[0];
+    const files = input.files ? Array.from(input.files) : [];
     input.value = "";
-    if (!event.nativeEvent.isTrusted || !file) return;
+    if (!event.nativeEvent.isTrusted || files.length === 0) return;
+    enqueueStageFiles(files, kind);
+  };
 
-    setReadingAttachments((n) => n + 1);
-    try {
-      const item =
-        kind === "text"
-          ? await readTextAttachment(file)
-          : await readImageAttachment(file);
-      stageAttachment(item);
-    } catch (error) {
-      onNotice(error instanceof Error ? error.message : "Failed to attach file.");
-    } finally {
-      setReadingAttachments((n) => Math.max(0, n - 1));
+  const canDropFiles = (caps.embeddedContext || caps.image) && !controlsLocked;
+
+  useEffect(() => {
+    if (controlsLocked) {
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
     }
+  }, [controlsLocked]);
+
+  const handleDragEnter = (event: DragEvent<HTMLFormElement>) => {
+    // Ungated on canDropFiles: depth must stay balanced even if the lock
+    // flips mid-drag, or the overlay would stick after dragleave.
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLFormElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    if (canDropFiles) event.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLFormElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDrop = (event: DragEvent<HTMLFormElement>) => {
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
+    if (!canDropFiles || !event.nativeEvent.isTrusted) return;
+    const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+    if (files.length === 0) return;
+    event.preventDefault();
+    enqueueStageFiles(files);
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!caps.image || controlsLocked || !event.nativeEvent.isTrusted) return;
+    const items = event.clipboardData?.items;
+    const images = extractPastedImageFiles(items);
+    if (images.length === 0) return;
+    // Only suppress the default paste when there is no text to insert;
+    // rich copies (text + image) should still land in the textarea.
+    if (!hasClipboardTextItem(items)) event.preventDefault();
+    enqueueStageFiles(images, "image");
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -250,6 +340,7 @@ export function ChatComposer({
   };
 
   const attachmentSummary = formatAttachmentSummary(attachments);
+  const draftSizeHint = formatDraftSizeHint(text);
   const describedBy =
     attachments.length > 0
       ? `${promptHintId} ${attachmentsStatusId}`
@@ -260,9 +351,23 @@ export function ChatComposer({
       <form
         aria-busy={isBusy}
         aria-label="Message composer"
-        className="rat-glass-surface rounded-[10px] p-2 sm:p-2.5 transition-shadow focus-within:ring-2 focus-within:ring-ring"
+        className={`rat-glass-surface relative rounded-[10px] p-2 sm:p-2.5 transition-shadow focus-within:ring-2 focus-within:ring-ring ${
+          isDraggingFiles ? "ring-2 ring-primary bg-primary/5" : ""
+        }`}
+        onDragEnter={handleDragEnter}
+        onDragLeave={handleDragLeave}
+        onDragOver={handleDragOver}
+        onDrop={handleDrop}
         onSubmit={handleSubmit}
       >
+        {isDraggingFiles && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[10px] border-2 border-dashed border-primary/70 bg-background/80 backdrop-blur-xs">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-primary/15 px-3 py-1 text-xs font-medium text-primary">
+              <PaperclipIcon aria-hidden="true" className="size-3.5" />
+              Drop text files or images to attach
+            </span>
+          </div>
+        )}
         <span aria-live="polite" className="sr-only" role="status">
           {readingAttachments > 0 ? "Reading attachment…" : ""}
         </span>
@@ -353,6 +458,7 @@ export function ChatComposer({
           className="min-h-[44px] max-h-40 w-full resize-none border-0 bg-transparent px-1.5 py-1 text-sm shadow-none focus-visible:ring-0"
           onChange={(e) => onTextChange(e.target.value)}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           placeholder={getComposerPlaceholder(state)}
           readOnly={writing || awaitingSend}
           ref={textareaRef}
@@ -399,6 +505,7 @@ export function ChatComposer({
                       accept=".txt,.md,.csv,.json,.log"
                       aria-hidden="true"
                       className="hidden"
+                      multiple
                       onChange={(e) => void handleFileChange(e, "text")}
                       ref={textFileRef}
                       tabIndex={-1}
@@ -433,6 +540,7 @@ export function ChatComposer({
                       accept="image/png,image/jpeg"
                       aria-hidden="true"
                       className="hidden"
+                      multiple
                       onChange={(e) => void handleFileChange(e, "image")}
                       ref={imageFileRef}
                       tabIndex={-1}
@@ -466,6 +574,14 @@ export function ChatComposer({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {draftSizeHint && !isTurnActive && (
+              <span
+                className="sr-only sm:not-sr-only sm:inline font-mono text-[10px] text-muted-foreground/80"
+                title="Approximate prompt size"
+              >
+                {draftSizeHint}
+              </span>
+            )}
             {isTurnActive ? (
               <Button
                 aria-keyshortcuts="Escape"

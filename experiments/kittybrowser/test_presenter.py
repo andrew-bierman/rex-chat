@@ -2,6 +2,7 @@ import argparse
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,13 +22,18 @@ class PromptTests(unittest.TestCase):
             socket.assert_not_called()
 
         with patch.object(presenter, "owner_paths", return_value=instance["paths"]), \
+                patch.object(presenter, "peer_pid", return_value=22), \
                 patch.object(presenter.socket, "socket") as socket:
             stream = socket.return_value.__enter__.return_value
-            stream.getsockopt.return_value = 22
             with self.assertRaisesRegex(ValueError, "Connected owner changed"):
                 with presenter.owner_connection("/fixture", instance):
                     self.fail("replacement peer unexpectedly accepted")
             stream.sendall.assert_not_called()
+
+    def test_peer_pid_of_a_real_unix_socket(self):
+        near, far = presenter.socket.socketpair(presenter.socket.AF_UNIX)
+        with near, far:
+            self.assertEqual(presenter.peer_pid(near), os.getpid())
 
     def test_cancel_changed_binding_and_unconfirmed_response(self):
         for confirm, replacement, expected_calls in (("n", False, 0), ("y", True, 0), ("y", False, 1)):
