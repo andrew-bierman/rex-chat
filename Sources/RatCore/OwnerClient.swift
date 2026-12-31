@@ -30,9 +30,9 @@ public struct OwnerReplay: Sendable {
 }
 
 public struct OwnerLaunch: Sendable {
-    fileprivate let owner: String
-    fileprivate let agent: [String]
-    fileprivate let cwd: String
+    let owner: String
+    let agent: [String]
+    let cwd: String
 
     public init(owner: String, agent: [String], cwd: String) throws {
         let files = FileManager.default
