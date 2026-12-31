@@ -70,8 +70,9 @@ final class OwnerLaunchSettingsTests: XCTestCase {
     }
 
     func testSaveAndLoadRoundTrip() throws {
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "rat-launch-\(UUID().uuidString)"))
-        defer { defaults.removePersistentDomain(forName: defaults.persistentDomainName ?? \"\") }
+        let suite = "rat-launch-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let settings = OwnerLaunchSettings(agentExecutable: "/bin/true", arguments: ["--flag"], cwd: directory.path)
         settings.save(to: defaults)
         XCTAssertEqual(OwnerLaunchSettings.load(from: defaults), settings)
