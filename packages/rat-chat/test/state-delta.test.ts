@@ -124,6 +124,25 @@ describe("state deltas", () => {
     expect(delta.turn?.events).toEqual([tool("x", "completed"), text("b")]);
   });
 
+  test("a changed field beyond kind/text/tool_call_id/title/status resends from that event", () => {
+    const encode = createStateDeltaEncoder();
+    const first: TurnEvent = { kind: "tool_call_update", tool_call_id: "x", title: "Run x", status: "pending", raw: "one" };
+    encode(makeState({ turn: makeTurn({ events: [first] }) }));
+    // A distinct object with the same checked fields but a different extra field
+    // must not be treated as unchanged by the cached comparison.
+    const { delta } = encode(
+      makeState({ turn: makeTurn({ events: [{ ...first, raw: "two" }] }) }),
+    );
+    expect(delta.turn?.events_from).toBe(0);
+    expect(delta.turn?.events).toEqual([{ ...first, raw: "two" }]);
+    // And a distinct object identical in every field is still recognised as unchanged.
+    const { delta: again } = encode(
+      makeState({ turn: makeTurn({ events: [{ ...first, raw: "two" }] }) }),
+    );
+    expect(again.turn?.events_from).toBe(1);
+    expect(again.turn?.events).toEqual([]);
+  });
+
   test("a new turn never builds on the events of the one before", () => {
     const encode = createStateDeltaEncoder();
     encode(makeState({ turn: makeTurn({ id: "t1", events: [text("same")] }) }));
