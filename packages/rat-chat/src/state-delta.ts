@@ -19,7 +19,37 @@ export interface StateDelta extends Omit<ChatStateSnapshot, "turn"> {
 }
 
 function isPlainText(event: TurnEvent): event is TurnEvent & { text: string } {
-  return event.kind === "assistant_text" && typeof event.text === "string" && Object.keys(event).length === 2;
+  if (event.kind !== "assistant_text" || typeof event.text !== "string") return false;
+  let keys = 0;
+  for (const key in event) {
+    if (Object.prototype.hasOwnProperty.call(event, key)) {
+      keys += 1;
+      if (keys > 2) return false;
+    }
+  }
+  return keys === 2;
+}
+
+/** The form in which `event` was last sent. The previous side of a diff must
+ *  compare against that, not the object's current value: a caller may reuse
+ *  and mutate an event object between frames, and the client still holds the
+ *  form it was sent. The cache is per encoder: each stream diffs against
+ *  what it sent, so one stream must not overwrite another's record for a
+ *  shared event object. */
+function sentSerializedEvent(cache: WeakMap<TurnEvent, string>, event: TurnEvent): string {
+  let cached = cache.get(event);
+  if (cached === undefined) {
+    cached = JSON.stringify(event);
+    cache.set(event, cached);
+  }
+  return cached;
+}
+
+/** The event's current form, recorded as the form sent for the next diff. */
+function currentSerializedEvent(cache: WeakMap<TurnEvent, string>, event: TurnEvent): string {
+  const serialized = JSON.stringify(event);
+  cache.set(event, serialized);
+  return serialized;
 }
 
 /**
@@ -46,19 +76,26 @@ export function joinReplyText(events: TurnEvent[]): TurnEvent[] {
   return joined;
 }
 
-function sameEvent(a: TurnEvent, b: TurnEvent): boolean {
-  if (a === b) return true;
+function sameEvent(cache: WeakMap<TurnEvent, string>, a: TurnEvent, b: TurnEvent): boolean {
+  // Same reference, possibly mutated since it was sent: only the sent form
+  // against the current form tells whether the client needs the change.
+  if (a === b) return sentSerializedEvent(cache, a) === currentSerializedEvent(cache, b);
   if (a.kind !== b.kind || a.text !== b.text) return false;
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (isPlainText(a) && isPlainText(b)) return true;
+  if (a.tool_call_id !== b.tool_call_id || a.title !== b.title || a.status !== b.status) {
+    return false;
+  }
+  return sentSerializedEvent(cache, a) === currentSerializedEvent(cache, b);
 }
 
 function diffEvents(
+  cache: WeakMap<TurnEvent, string>,
   previous: TurnEvent[],
   next: TurnEvent[],
 ): Pick<TurnDelta, "events_from" | "append_text" | "events"> {
   const shared = Math.min(previous.length, next.length);
   let from = 0;
-  while (from < shared && sameEvent(previous[from], next[from])) from += 1;
+  while (from < shared && sameEvent(cache, previous[from], next[from])) from += 1;
   if (from < shared) {
     const before = previous[from];
     const after = next[from];
@@ -113,6 +150,7 @@ export function createStateDeltaEncoder(
   let sentLast: ReplayTurn | undefined;
   let sentTurnId: string | null = null;
   let sentEvents: TurnEvent[] = [];
+  const serializedEventCache = new WeakMap<TurnEvent, string>();
 
   return (snap) => {
     const { history, turn } = snap;
@@ -136,7 +174,10 @@ export function createStateDeltaEncoder(
     if (turn) {
       const events = joinReplyText(turn.events ?? []);
       const previous = turn.id === sentTurnId ? sentEvents : [];
-      turnDelta = { ...turn, ...diffEvents(previous, events) };
+      turnDelta = { ...turn, ...diffEvents(serializedEventCache, previous, events) };
+      // Record every sent event's form, including ones past the first diff,
+      // so the next diff compares against what was sent, not a mutated object.
+      for (const event of events) currentSerializedEvent(serializedEventCache, event);
       sentEvents = events;
     } else {
       sentEvents = [];
