@@ -174,7 +174,7 @@ describe("attachment limits and image validation", () => {
     expect(imageDimensionsFromBytes(new Uint8Array(MAX_IMAGE_FILE_BYTES + 1), "image/png")).toBeNull();
 
     // Multi-byte UTF-8 strings fall back from ASCII fast path cleanly.
-    expect(estimatePayloadBytes({ type: "reference", path: "café/résumé.ts" })).toBe(16);
+    expect(estimatePayloadBytes({ type: "reference", path: "café/résumé.ts" })).toBe(17);
     expect(estimatePayloadBytes({ type: "text", name: "a.txt", text: "🚀 hi" })).toBe(7);
 
     const png = pngHeader(32, 16);
