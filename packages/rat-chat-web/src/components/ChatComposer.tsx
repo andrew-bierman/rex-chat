@@ -254,9 +254,9 @@ export function ChatComposer({
   };
 
   const handleDragOver = (event: DragEvent<HTMLFormElement>) => {
-    if (!canDropFiles || !event.dataTransfer?.types?.includes("Files")) return;
+    if (!event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
+    if (canDropFiles) event.dataTransfer.dropEffect = "copy";
   };
 
   const handleDragLeave = (event: DragEvent<HTMLFormElement>) => {
@@ -271,6 +271,7 @@ export function ChatComposer({
   const handleDrop = (event: DragEvent<HTMLFormElement>) => {
     dragDepthRef.current = 0;
     setIsDraggingFiles(false);
+    if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
     if (!canDropFiles || !event.nativeEvent.isTrusted) return;
     const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
     if (files.length === 0) return;
