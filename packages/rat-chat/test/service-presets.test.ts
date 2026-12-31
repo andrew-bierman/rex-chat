@@ -138,4 +138,40 @@ describe("discoverHostPresets", () => {
       command: [stub, "acp"],
     });
   });
+
+  test("deduplicates PATH entries, skips non-existent dirs, and preserves precedence in batch discovery", () => {
+    const root = makeTempDir("discover-dedup");
+    const first = path.join(root, "first");
+    const second = path.join(root, "second");
+    const missing = path.join(root, "does-not-exist");
+
+    const firstAgy = path.join(first, "agy");
+    const secondAgy = path.join(second, "agy");
+    const secondCodex = path.join(second, "codex-acp");
+    writeExecutable(firstAgy);
+    writeExecutable(secondAgy);
+    writeExecutable(secondCodex);
+
+    process.env.PATH = [missing, first, first, second, missing, second].join(path.delimiter);
+
+    const discovered = discoverHostPresets();
+    expect(discovered.find((preset) => preset.id === "agy")?.command).toEqual([firstAgy, "acp"]);
+    expect(discovered.find((preset) => preset.id === "codex")?.command).toEqual([secondCodex]);
+
+    const customFile = path.join(root, "custom.json");
+    fs.writeFileSync(
+      customFile,
+      JSON.stringify([
+        { id: "c1", label: "C1", command: ["agy", "acp"] },
+        { id: "c2", label: "C2", command: ["codex-acp"] },
+        { id: "c3", label: "C3", command: ["missing-agent-bin-xyz"] },
+      ]),
+    );
+    const custom = loadCustomPresets(customFile);
+    expect(custom.map((preset) => preset.command)).toEqual([
+      [firstAgy, "acp"],
+      [secondCodex],
+      ["missing-agent-bin-xyz"],
+    ]);
+  });
 });
