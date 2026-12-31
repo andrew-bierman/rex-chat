@@ -77,11 +77,10 @@ enum Rat {
 
     static func ownerLaunch() -> OwnerLaunch? {
         let environment = ProcessInfo.processInfo.environment
-        guard let owner = environment["RAT_OWNER_BINARY"],
-              let command = environment["RAT_ACP_COMMAND"],
-              let argv = try? JSONDecoder().decode([String].self, from: Data(command.utf8)),
-              let cwd = environment["RAT_ACP_CWD"] else { return nil }
-        return try? OwnerLaunch(owner: owner, agent: argv, cwd: cwd)
+        let bundled = CommandLine.arguments.first.map { OwnerLaunchSettings.bundledOwnerPath(executablePath: $0) }
+        return OwnerLaunchSettings.resolve(environment: environment,
+                                            saved: OwnerLaunchSettings.load(),
+                                            bundledOwner: bundled)
     }
 
     static func showRex() {
@@ -110,12 +109,11 @@ private struct MacApp: App {
     @State private var ownerDrafts = ConversationDraftStore<OwnerIdentity>()
     @State private var ownerAttachmentDrafts = OwnerAttachmentDrafts()
     private let owner = Rat.ownerConfiguration()
-    private let launch = Rat.ownerLaunch()
 
     var body: some Scene {
         Window("Rex Conversations", id: "conversations") {
             ConversationPicker(registry: Rat.registry(), rex: Rat.configuration(), drafts: drafts,
-                               owner: owner, launch: launch, ownerDrafts: ownerDrafts,
+                               owner: owner, ownerDrafts: ownerDrafts,
                                ownerAttachmentDrafts: ownerAttachmentDrafts)
                 .frame(minWidth: 680, minHeight: 420)
         }
@@ -149,7 +147,6 @@ private struct ConversationPicker: View {
     let rex: Rex
     let drafts: ConversationDrafts
     let owner: OwnerClient?
-    let launch: OwnerLaunch?
     let ownerDrafts: ConversationDraftStore<OwnerIdentity>
     let ownerAttachmentDrafts: OwnerAttachmentDrafts
     @Environment(\.openWindow) private var openWindow
@@ -158,6 +155,7 @@ private struct ConversationPicker: View {
     @State private var status: String?
     @State private var creating = false
     @State private var selection: Selection?
+    @State private var showLaunchSettings = false
 
     private var rows: [ConversationRow<Selection>] {
         var identities = owners
@@ -195,6 +193,14 @@ private struct ConversationPicker: View {
                 .disabled(creating)
                 .help("Start an ACP conversation in Rex")
                 .keyboardShortcut("n", modifiers: .command)
+            Button("ACP Settings…", systemImage: "gearshape") { showLaunchSettings = true }
+                .help("Change the ACP agent and working directory")
+        }
+        .sheet(isPresented: $showLaunchSettings) {
+            OwnerLaunchSettingsSheet(
+                initial: OwnerLaunchSettings.prefill(environment: ProcessInfo.processInfo.environment,
+                                                    saved: OwnerLaunchSettings.load()),
+                onSave: { _ in startFromSaved() })
         }
         .task {
             while !Task.isCancelled {
@@ -232,10 +238,31 @@ private struct ConversationPicker: View {
 
     private func create() {
         guard !creating else { return }
-        guard let owner, let launch else {
-            status = "Configure an ACP command to start a conversation in Rex."
+        guard owner != nil else {
+            status = "Rex is not available. Check the Rex server."
             return
         }
+        guard let launch = Rat.ownerLaunch() else {
+            showLaunchSettings = true
+            return
+        }
+        start(launch)
+    }
+
+    private func startFromSaved() {
+        guard owner != nil else {
+            status = "Rex is not available. Check the Rex server."
+            return
+        }
+        guard let launch = Rat.ownerLaunch() else {
+            status = "The bundled rat-rex-owner was not found next to Rat. Reinstall Rat.app, or set RAT_OWNER_BINARY."
+            return
+        }
+        start(launch)
+    }
+
+    private func start(_ launch: OwnerLaunch) {
+        guard let owner else { return }
         creating = true
         status = nil
         Task {
@@ -248,6 +275,83 @@ private struct ConversationPicker: View {
                 status = error.localizedDescription
             }
         }
+    }
+}
+
+@MainActor
+private struct OwnerLaunchSettingsSheet: View {
+    let initial: OwnerLaunchSettings
+    let onSave: (OwnerLaunchSettings) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var agentExecutable: String
+    @State private var argumentsText: String
+    @State private var cwd: String
+    @State private var errors: [String] = []
+
+    init(initial: OwnerLaunchSettings, onSave: @escaping (OwnerLaunchSettings) -> Void) {
+        self.initial = initial
+        self.onSave = onSave
+        _agentExecutable = State(initialValue: initial.agentExecutable)
+        _argumentsText = State(initialValue: initial.arguments.joined(separator: " "))
+        _cwd = State(initialValue: initial.cwd)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("ACP Agent").font(.title2)
+            Text("Set the agent Rat starts for a new conversation. Environment variables (RAT_ACP_COMMAND, RAT_ACP_CWD) take precedence over these saved values.")
+                .foregroundStyle(.secondary)
+            HStack {
+                TextField("Agent executable (absolute path)", text: $agentExecutable)
+                Button("Choose…") { chooseFile() }
+            }
+            TextField("Arguments (optional, space-separated)", text: $argumentsText)
+            HStack {
+                TextField("Working directory (absolute path)", text: $cwd)
+                Button("Choose…") { chooseDirectory() }
+            }
+            Text("Do not put credentials in the arguments: the owner saves them in its local launch configuration.")
+                .foregroundStyle(.secondary)
+            ForEach(errors, id: \.self) { Text($0).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save and Start") { save() }
+            }
+        }
+        .padding()
+        .frame(minWidth: 520)
+    }
+
+    private func save() {
+        let settings = OwnerLaunchSettings(
+            agentExecutable: agentExecutable.trimmingCharacters(in: .whitespacesAndNewlines),
+            arguments: argumentsText.components(separatedBy: CharacterSet.whitespacesAndNewlines).filter { !$0.isEmpty },
+            cwd: cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let problems = settings.validationErrors()
+        guard problems.isEmpty else { errors = problems; return }
+        settings.save()
+        onSave(settings)
+        dismiss()
+    }
+
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsOtherFileTypes = true
+        panel.prompt = "Choose"
+        panel.message = "Choose an ACP agent executable."
+        if panel.runModal() == .OK, let url = panel.url { agentExecutable = url.path }
+    }
+
+    private func chooseDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.prompt = "Choose"
+        panel.message = "Choose the working directory for new conversations."
+        if panel.runModal() == .OK, let url = panel.url { cwd = url.path }
     }
 }
 
