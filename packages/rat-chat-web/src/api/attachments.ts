@@ -155,12 +155,24 @@ export async function readTextAttachment(file: File): Promise<DraftAttachment> {
 }
 
 export async function readImageAttachment(file: File): Promise<DraftAttachment> {
-  if (file.size > MAX_IMAGE_FILE_BYTES || (file.type !== "image/png" && file.type !== "image/jpeg")) {
+  if (file.size > MAX_IMAGE_FILE_BYTES) {
     throw new Error("Select a PNG or JPEG image up to 1 MiB.");
   }
   const blob = new Uint8Array(await file.arrayBuffer());
+  // Drops can carry an empty MIME type; sniff the magic bytes so the
+  // extension-based classification in classifyAttachmentFile is reachable.
+  let mime: "image/png" | "image/jpeg" = file.type.toLowerCase() as "image/png" | "image/jpeg";
+  if (mime !== "image/png" && mime !== "image/jpeg") {
+    if (blob.length >= 8 && blob[0] === 0x89 && blob[1] === 0x50 && blob[2] === 0x4e && blob[3] === 0x47) {
+      mime = "image/png";
+    } else if (blob.length >= 2 && blob[0] === 0xff && blob[1] === 0xd8) {
+      mime = "image/jpeg";
+    } else {
+      throw new Error("Select a PNG or JPEG image up to 1 MiB.");
+    }
+  }
   // Validate dimensions directly on raw bytes before base64 encoding or bitmap decoding.
-  const size = imageDimensionsFromBytes(blob, file.type);
+  const size = imageDimensionsFromBytes(blob, mime);
   if (!size || size.some((v) => v < 1 || v > MAX_IMAGE_DIMENSION)) {
     throw new Error("Select an image up to 4,096 pixels per side.");
   }
@@ -173,6 +185,6 @@ export async function readImageAttachment(file: File): Promise<DraftAttachment> 
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     label: `Image: ${file.name}`,
     sizeBytes: blob.byteLength,
-    payload: { type: "image", mimeType: file.type, data },
+    payload: { type: "image", mimeType: mime, data },
   };
 }
