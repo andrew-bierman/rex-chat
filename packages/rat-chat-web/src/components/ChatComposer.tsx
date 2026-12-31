@@ -40,9 +40,10 @@ import {
 } from "react";
 import { canSendPrompt, canStopTurn, isTrustedClick } from "./chat-state";
 import {
-  classifyAttachmentFile,
   extractPastedImageFiles,
   formatDraftSizeHint,
+  hasClipboardTextItem,
+  stageFilesBatch,
 } from "./composer-attachments";
 import { canStepHistoryFromTextarea } from "./prompt-history";
 
@@ -102,6 +103,11 @@ export function ChatComposer({
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const dragDepthRef = useRef(0);
+  const batchQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const attachmentsRef = useRef(attachments);
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
 
   const composerId = useId();
   const refPanelId = `${composerId}-ref-panel`;
@@ -197,40 +203,34 @@ export function ChatComposer({
     }
   };
 
-  const stageFilesBatch = async (
-    files: File[],
-    forcedKind?: "text" | "image",
-  ) => {
+  // Serialize batches so overlapping paste/drop batches validate caps
+  // against the live attachment list, not a stale render snapshot.
+  const enqueueStageFiles = (files: File[], forcedKind?: "text" | "image") => {
     if (files.length === 0) return;
-    setReadingAttachments((n) => n + 1);
-    const stagedSoFar: Array<Pick<DraftAttachment, "sizeBytes">> = [...attachments];
-    try {
-      for (const file of files) {
-        const kind = forcedKind ?? classifyAttachmentFile(file, caps);
-        if (!kind) {
-          onNotice(
-            `Unsupported file "${file.name}". Attach UTF-8 text (.txt/.md/.csv/.json/.log) or PNG/JPEG images.`,
-          );
-          continue;
-        }
-        const item =
-          kind === "text"
-            ? await readTextAttachment(file)
-            : await readImageAttachment(file);
-        const check = canAddAttachment(stagedSoFar, item.sizeBytes);
-        if (!check.ok) {
-          onNotice(check.reason);
-          break;
-        }
-        onNotice("");
-        stagedSoFar.push(item);
-        onAddAttachment(item);
+    const run = batchQueueRef.current.then(async () => {
+      setReadingAttachments((n) => n + 1);
+      try {
+        await stageFilesBatch(
+          files,
+          {
+            caps,
+            existing: attachmentsRef.current,
+            readTextAttachment,
+            readImageAttachment,
+            onAdd: (item) => {
+              attachmentsRef.current = [...attachmentsRef.current, item];
+              onAddAttachment(item);
+            },
+            onNotice,
+          },
+          forcedKind,
+        );
+      } finally {
+        setReadingAttachments((n) => Math.max(0, n - 1));
       }
-    } catch (error) {
-      onNotice(error instanceof Error ? error.message : "Failed to attach file.");
-    } finally {
-      setReadingAttachments((n) => Math.max(0, n - 1));
-    }
+    });
+    batchQueueRef.current = run.catch(() => {});
+    void run;
   };
 
   const handleFileChange = async (
@@ -241,13 +241,22 @@ export function ChatComposer({
     const files = input.files ? Array.from(input.files) : [];
     input.value = "";
     if (!event.nativeEvent.isTrusted || files.length === 0) return;
-    await stageFilesBatch(files, kind);
+    enqueueStageFiles(files, kind);
   };
 
   const canDropFiles = (caps.embeddedContext || caps.image) && !controlsLocked;
 
+  useEffect(() => {
+    if (controlsLocked) {
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+    }
+  }, [controlsLocked]);
+
   const handleDragEnter = (event: DragEvent<HTMLFormElement>) => {
-    if (!canDropFiles || !event.dataTransfer?.types?.includes("Files")) return;
+    // Ungated on canDropFiles: depth must stay balanced even if the lock
+    // flips mid-drag, or the overlay would stick after dragleave.
+    if (!event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
     dragDepthRef.current += 1;
     setIsDraggingFiles(true);
@@ -260,7 +269,7 @@ export function ChatComposer({
   };
 
   const handleDragLeave = (event: DragEvent<HTMLFormElement>) => {
-    if (!canDropFiles) return;
+    if (!event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
@@ -276,15 +285,18 @@ export function ChatComposer({
     const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
     if (files.length === 0) return;
     event.preventDefault();
-    void stageFilesBatch(files);
+    enqueueStageFiles(files);
   };
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!caps.image || controlsLocked || !event.nativeEvent.isTrusted) return;
-    const images = extractPastedImageFiles(event.clipboardData?.items);
+    const items = event.clipboardData?.items;
+    const images = extractPastedImageFiles(items);
     if (images.length === 0) return;
-    event.preventDefault();
-    void stageFilesBatch(images, "image");
+    // Only suppress the default paste when there is no text to insert;
+    // rich copies (text + image) should still land in the textarea.
+    if (!hasClipboardTextItem(items)) event.preventDefault();
+    enqueueStageFiles(images, "image");
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -564,7 +576,7 @@ export function ChatComposer({
           <div className="flex items-center gap-1.5">
             {draftSizeHint && !isTurnActive && (
               <span
-                className="hidden sm:inline font-mono text-[10px] text-muted-foreground/80"
+                className="sr-only sm:not-sr-only sm:inline font-mono text-[10px] text-muted-foreground/80"
                 title="Approximate prompt size"
               >
                 {draftSizeHint}

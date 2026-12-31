@@ -1,3 +1,4 @@
+import { canAddAttachment } from "@/api/attachments";
 import { createRatChatClient, RatApiError } from "@/api/client";
 import type {
   ChatState,
@@ -1048,7 +1049,11 @@ export function ChatApp() {
         <ChatComposer
           attachments={attachments}
           awaitingSend={awaitingSend}
-          onAddAttachment={(item) => setAttachments((prev) => [...prev, item])}
+          onAddAttachment={(item) =>
+            setAttachments((prev) =>
+              canAddAttachment(prev, item.sizeBytes).ok ? [...prev, item] : prev,
+            )
+          }
           onNotice={setLocalNotice}
           onRemoveAttachment={(index) =>
             setAttachments((prev) => prev.filter((_, i) => i !== index))

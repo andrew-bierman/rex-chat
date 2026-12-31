@@ -139,10 +139,20 @@ describe("attachment limits and image validation", () => {
     expect(exact.sizeBytes).toBe(MAX_TEXT_FILE_BYTES);
   });
 
-  it("rejects image attachments with wrong MIME, oversized files, malformed data, or dimensions above 4096px", async () => {
+  it("sniffs PNG/JPEG magic bytes when the MIME type is empty (drops)", async () => {
+    const png = await readImageAttachment(fileFromBytes(pngHeader(32, 16), "photo.png", ""));
+    expect(png.payload).toMatchObject({ type: "image", mimeType: "image/png" });
+    const jpeg = await readImageAttachment(fileFromBytes(jpegSof(0xc0, 32, 16), "photo.jpg", ""));
+    expect(jpeg.payload).toMatchObject({ type: "image", mimeType: "image/jpeg" });
     await expect(
-      readImageAttachment(fileFromBytes(pngHeader(32, 16), "image.png", "image/gif")),
+      readImageAttachment(fileFromBytes(new Uint8Array([1, 2, 3]), "photo.png", "")),
     ).rejects.toThrow("PNG or JPEG");
+  });
+
+  it("rejects image attachments with wrong MIME, oversized files, malformed data, or dimensions above 4096px", async () => {
+    // A mismatched declared type is resolved by magic bytes, not rejected.
+    const sniffed = await readImageAttachment(fileFromBytes(pngHeader(32, 16), "image.png", "image/gif"));
+    expect(sniffed.payload).toMatchObject({ type: "image", mimeType: "image/png" });
 
     const oversized = new Uint8Array(MAX_IMAGE_FILE_BYTES + 1);
     await expect(
