@@ -158,6 +158,26 @@ describe("state deltas", () => {
     expect(again.turn?.events).toEqual([]);
   });
 
+  test("two streams sharing a mutated event each resend the change", () => {
+    const encodeA = createStateDeltaEncoder();
+    const encodeB = createStateDeltaEncoder();
+    const event: TurnEvent = { kind: "tool_call_update", tool_call_id: "x", title: "Run x", status: "pending", raw: "one" };
+    encodeA(makeState({ turn: makeTurn({ events: [event] }) }));
+    encodeB(makeState({ turn: makeTurn({ events: [event] }) }));
+    // The shared event object is mutated in place, as snapshot() returns this.turn.
+    event.raw = "two";
+    const { delta: a } = encodeA(makeState({ turn: makeTurn({ events: [event] }) }));
+    expect(a.turn?.events_from).toBe(0);
+    expect(a.turn?.events).toEqual([{ ...event, raw: "two" }]);
+    // B still holds "one"; A's encode must not have overwritten B's sent form.
+    const { delta: b } = encodeB(makeState({ turn: makeTurn({ events: [event] }) }));
+    expect(b.turn?.events_from).toBe(0);
+    expect(b.turn?.events).toEqual([{ ...event, raw: "two" }]);
+    // And neither stream resends it again without a further change.
+    expect(encodeA(makeState({ turn: makeTurn({ events: [event] }) })).delta.turn?.events_from).toBe(1);
+    expect(encodeB(makeState({ turn: makeTurn({ events: [event] }) })).delta.turn?.events_from).toBe(1);
+  });
+
   test("a new turn never builds on the events of the one before", () => {
     const encode = createStateDeltaEncoder();
     encode(makeState({ turn: makeTurn({ id: "t1", events: [text("same")] }) }));
