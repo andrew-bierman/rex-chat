@@ -10,6 +10,7 @@ export function trimTrailingBlanks(text: string): string {
 }
 
 export function stripAnsi(text: string): string {
+  if (!text.includes("\x1b")) return text;
   // A capture can end inside an escape sequence, so every form also consumes a
   // truncated sequence at the end of the text. String payloads (OSC, DCS, SOS,
   // PM, APC) run until BEL or ST; an ESC that is not ST is payload, not text.
@@ -65,16 +66,20 @@ function stripTrailingNoiseLines(lines: string[]): string[] {
 function fencedLines(lines: string[]): boolean[] {
   const inside = new Array<boolean>(lines.length).fill(false);
   for (let start = 0; start < lines.length; start += 1) {
-    const open = CODE_FENCE_RE.exec(lines[start]!);
+    const startLine = lines[start]!;
+    if (!startLine.includes("```") && !startLine.includes("~~~")) continue;
+    const open = CODE_FENCE_RE.exec(startLine);
     if (!open) continue;
     const fence = open[1]!;
     // CommonMark §4.5: backtick info strings cannot contain backticks, so
     // single-line ```inline``` spans never open a code block.
-    if (fence[0] === "`" && lines[start]!.slice(open[0].length).includes("`")) continue;
+    if (fence[0] === "`" && startLine.slice(open[0].length).includes("`")) continue;
     for (let end = start + 1; end < lines.length; end += 1) {
-      const close = CODE_FENCE_RE.exec(lines[end]!);
+      const endLine = lines[end]!;
+      if (!endLine.includes(fence[0]!)) continue;
+      const close = CODE_FENCE_RE.exec(endLine);
       if (!close || close[1]![0] !== fence[0] || close[1]!.length < fence.length) continue;
-      if (!/^\s*[`~]+\s*$/.test(lines[end]!)) continue;
+      if (!/^\s*[`~]+\s*$/.test(endLine)) continue;
       inside.fill(true, start, end + 1);
       start = end;
       break;
@@ -109,9 +114,9 @@ export function parseTerminalCaptureToHistory(rawText: string): {
   history: ReplayTurn[];
   trailingUserPrompt: string | null;
 } {
-  const cleaned = trimTrailingBlanks(
-    stripAnsi(rawText).replace(/\r\n?/g, "\n"),
-  );
+  const stripped = stripAnsi(rawText);
+  const normalized = stripped.includes("\r") ? stripped.replace(/\r\n?/g, "\n") : stripped;
+  const cleaned = trimTrailingBlanks(normalized);
   if (!cleaned.trim()) {
     return { history: [], trailingUserPrompt: null };
   }
