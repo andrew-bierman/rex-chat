@@ -238,7 +238,7 @@ private struct ConversationPicker: View {
 
     private func create() {
         guard !creating else { return }
-        guard let owner else {
+        guard owner != nil else {
             status = "Rex is not available. Check the Rex server."
             return
         }
@@ -250,7 +250,7 @@ private struct ConversationPicker: View {
     }
 
     private func startFromSaved() {
-        guard let owner else {
+        guard owner != nil else {
             status = "Rex is not available. Check the Rex server."
             return
         }
